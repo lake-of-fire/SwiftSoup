@@ -777,7 +777,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 case .pre, .listing:
                     try closePIfInButtonScope()
                     try tb.insert(startTag)
-                    // todo: ignore LF if next token
+                    tb.ignoreNextLineFeed = true
                     tb.framesetOk(false)
                 case .applet, .marquee, .object:
                     try reconstructFormattingIfNeeded()
@@ -976,7 +976,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                                 try tb.processEndTag(UTF8Arrays.p)
                             }
                             try tb.insert(startTag)
-                            // todo: ignore LF if next token
+                            tb.ignoreNextLineFeed = true
                             tb.framesetOk(false)
                             return true
                         }
@@ -1079,7 +1079,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                                 try tb.processEndTag(UTF8Arrays.p)
                             }
                             try tb.insert(startTag)
-                            // todo: ignore LF if next token
+                            tb.ignoreNextLineFeed = true
                             tb.framesetOk(false)
                         } else if equalsSlice(UTF8Arrays.li, nameSlice) {
                             try handleLiStart()

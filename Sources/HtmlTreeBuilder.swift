@@ -58,6 +58,7 @@ class HtmlTreeBuilder: TreeBuilder {
     
     private var _framesetOk: Bool = true // if ok to go into frameset
     private var fosterInserts: Bool = false // if next inserts should be fostered
+    var ignoreNextLineFeed: Bool = false
     private var fragmentParsing: Bool = false // if parsing a fragment of html
     // Only true inside the private fragment parse loop, not manual token processing.
     private var constructingFragment: Bool = false
@@ -91,6 +92,7 @@ class HtmlTreeBuilder: TreeBuilder {
         emptyEnd.reset()
         _framesetOk = true
         fosterInserts = false
+        ignoreNextLineFeed = false
         fragmentParsing = false
         constructingFragment = false
         currentToken = nil
@@ -188,6 +190,9 @@ class HtmlTreeBuilder: TreeBuilder {
     public override func process(_ token: Token)throws->Bool {
         if shouldProcessForeign(token) {
             return try HtmlTreeBuilderState.ForeignContent.process(token, self)
+        }
+        if ignoreNextLineFeed && token.type != .Char {
+            ignoreNextLineFeed = false
         }
         if !tracksErrors, !tracksSourceRanges, _state == .InBody {
             switch token.type {
@@ -467,6 +472,25 @@ class HtmlTreeBuilder: TreeBuilder {
     
     @inlinable
     func insert(_ characterToken: Token.Char) throws {
+        if ignoreNextLineFeed {
+            ignoreNextLineFeed = false
+            if let data = characterToken.getDataSlice(), let first = data.first {
+                let skipCount: Int
+                if first == TokeniserStateVars.newLineByte {
+                    skipCount = 1
+                } else if first == TokeniserStateVars.carriageReturnByte {
+                    skipCount = data.count > 1 && data[1] == TokeniserStateVars.newLineByte ? 2 : 1
+                } else {
+                    skipCount = 0
+                }
+                if skipCount > 0 {
+                    _ = characterToken.data(data.dropFirst(skipCount))
+                    characterToken.sourceRange = nil
+                    currentElement()?.markSourceDirty(force: true)
+                    if data.count == skipCount { return }
+                }
+            }
+        }
         let current = currentElement()
         let currentTag = current?._tag
         let currentTagId = currentTag?.tagId ?? .none
