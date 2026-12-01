@@ -135,6 +135,66 @@ final class DocumentTypeIdentifierQuotingTests: XCTestCase {
         XCTAssertEqual(try doctype(in: reparsed).attr("systemId"), "urn:library:\"edition\"")
     }
 
+    func testExplicitEmptyIdentifiersRoundTripAlongsideMissingIdentifiers() throws {
+        let declarations = [
+            #"<!DOCTYPE html SYSTEM "">"#,
+            #"<!DOCTYPE html PUBLIC "">"#,
+            #"<!DOCTYPE html PUBLIC "" "urn:system">"#,
+            #"<!DOCTYPE html PUBLIC "public-name" "">"#,
+            #"<!DOCTYPE html PUBLIC "" "">"#,
+            #"<!DOCTYPE html PUBLIC "public-name">"#,
+        ]
+        for declaration in declarations {
+            let parsed = try document(declaration)
+            let serialized = try doctype(in: parsed).outerHtml()
+            XCTAssertEqual(serialized, declaration)
+            let reparsed = try document(serialized)
+            XCTAssertEqual(try doctype(in: reparsed).outerHtml(), declaration)
+            XCTAssertTrue(parsed.quirksMode() == .noQuirks, declaration)
+            XCTAssertTrue(reparsed.quirksMode() == parsed.quirksMode(), declaration)
+        }
+    }
+
+    func testCopiesRetainBothExplicitEmptyIdentifiers() throws {
+        let declaration = #"<!DOCTYPE html PUBLIC "" "">"#
+        let parsed = try document(declaration)
+        let original = try doctype(in: parsed)
+        let documentCopy = try XCTUnwrap(parsed.copy() as? Document)
+        for copy in [
+            try XCTUnwrap(original.copy() as? DocumentType),
+            try XCTUnwrap(original.copy(parent: nil) as? DocumentType),
+            try doctype(in: documentCopy),
+        ] {
+            XCTAssertEqual(try copy.outerHtml(), declaration)
+        }
+    }
+
+    func testEmptySystemIdentifierPreservesLimitedQuirksOnReserialization() throws {
+        let declaration = #"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "">"#
+        let parsed = try document(declaration)
+        XCTAssertTrue(parsed.quirksMode() == .limitedQuirks)
+
+        let serialized = try parsed.outerHtml()
+        XCTAssertTrue(serialized.hasPrefix(declaration))
+        XCTAssertTrue(try SwiftSoup.parse(serialized).quirksMode() == .limitedQuirks)
+
+        let withoutSystem = #"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">"#
+        XCTAssertTrue(try document(withoutSystem).quirksMode() == .quirks)
+    }
+
+    func testXMLKeepsAnExplicitEmptySystemIdentifier() throws {
+        let declaration = #"<!DOCTYPE root SYSTEM "">"#
+        let parsed = try SwiftSoup.parse(declaration + "<root/>", "", Parser.xmlParser())
+        parsed.outputSettings().syntax(syntax: .xml)
+        XCTAssertEqual(try doctype(in: parsed).outerHtml(), declaration)
+    }
+
+    func testConvenienceConstructorStillTreatsEmptyArgumentsAsMissing() throws {
+        XCTAssertEqual(try DocumentType("html", "", "", "").outerHtml(), "<!doctype html>")
+        XCTAssertEqual(try DocumentType("html", "public-name", "", "").outerHtml(),
+                       #"<!DOCTYPE html PUBLIC "public-name">"#)
+    }
+
     func testOrdinaryHTML5AndWhitespaceIdentifiersKeepTheirOutput() throws {
         for source in ["<!doctype html>",
                        "<!DOCTYPE html SYSTEM \"urn:system\">",

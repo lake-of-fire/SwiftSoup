@@ -46,6 +46,7 @@ open class Token {
         let publicIdentifier: StringBuilder = StringBuilder()
         let systemIdentifier: StringBuilder = StringBuilder()
         var forceQuirks: Bool  = false
+        var hasPublicIdentifier = false
         var hasSystemIdentifier = false
         
         override init() {
@@ -61,6 +62,7 @@ open class Token {
             Token.reset(publicIdentifier)
             Token.reset(systemIdentifier)
             forceQuirks = false
+            hasPublicIdentifier = false
             hasSystemIdentifier = false
             return self
         }

@@ -160,6 +160,8 @@ public class XmlTreeBuilder: TreeBuilder {
             pubSysKeySlice: d.getPubSysKeySlice(),
             publicIdSlice: d.takePublicIdentifierSlice(),
             systemIdSlice: d.takeSystemIdentifierSlice(),
+            hasPublicIdentifier: d.hasPublicIdentifier,
+            hasSystemIdentifier: d.hasSystemIdentifier,
             baseUri: baseUri
         )
         if let range = d.sourceRange {

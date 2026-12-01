@@ -21,7 +21,9 @@ public class DocumentType: Node {
     private static let pubSysKeySlice = ByteSlice.fromArray(PUB_SYS_KEY)
     private static let publicIdKeySlice = ByteSlice.fromArray(PUBLIC_ID)
     private static let systemIdKeySlice = ByteSlice.fromArray(SYSTEM_ID)
-    // todo: quirk mode from publicId and systemId
+    // A parsed quoted identifier can be present even when its value is empty.
+    private var hasPublicIdentifier = false
+    private var hasSystemIdentifier = false
 
     /**
      Create a new doctype element.
@@ -71,7 +73,12 @@ public class DocumentType: Node {
     }
 
     @usableFromInline
-    internal init(nameSlice: ByteSlice, pubSysKeySlice: ByteSlice?, publicIdSlice: ByteSlice, systemIdSlice: ByteSlice, baseUri: [UInt8]) {
+    internal init(
+        nameSlice: ByteSlice, pubSysKeySlice: ByteSlice?, publicIdSlice: ByteSlice, systemIdSlice: ByteSlice,
+        hasPublicIdentifier: Bool, hasSystemIdentifier: Bool, baseUri: [UInt8]
+    ) {
+        self.hasPublicIdentifier = hasPublicIdentifier
+        self.hasSystemIdentifier = hasSystemIdentifier
         super.init(baseUri)
         do {
             let attrs = ensureAttributesForWrite()
@@ -95,7 +102,9 @@ public class DocumentType: Node {
 
 
     override func outerHtmlHead(_ accum: StringBuilder, _ depth: Int, _ out: OutputSettings) {
-        if (out.syntax() == OutputSettings.Syntax.html && !has(DocumentType.PUBLIC_ID) && !has(DocumentType.SYSTEM_ID)) {
+        let publicIdentifier = identifierSlice(DocumentType.PUBLIC_ID, wasPresent: hasPublicIdentifier)
+        let systemIdentifier = identifierSlice(DocumentType.SYSTEM_ID, wasPresent: hasSystemIdentifier)
+        if out.syntax() == .html && publicIdentifier == nil && systemIdentifier == nil {
             // looks like a html5 doctype, go lowercase for aesthetics
             accum.append("<!doctype")
         } else {
@@ -114,19 +123,20 @@ public class DocumentType: Node {
             }
         }
 
-        if (has(DocumentType.PUBLIC_ID)) {
-            if let slice = attributes?.valueSliceCaseSensitive(DocumentType.PUBLIC_ID), !slice.isEmpty {
-                appendQuotedIdentifier(slice, to: accum)
-            }
-
+        if let publicIdentifier {
+            appendQuotedIdentifier(publicIdentifier, to: accum)
         }
-        if (has(DocumentType.SYSTEM_ID)) {
-            if let slice = attributes?.valueSliceCaseSensitive(DocumentType.SYSTEM_ID), !slice.isEmpty {
-                appendQuotedIdentifier(slice, to: accum)
-            }
-
+        if let systemIdentifier {
+            appendQuotedIdentifier(systemIdentifier, to: accum)
         }
+
         accum.append(">")
+    }
+
+    private func identifierSlice(_ key: [UInt8], wasPresent: Bool) -> ByteSlice? {
+        guard let identifier = attributes?.valueSliceCaseSensitive(key),
+              wasPresent || !identifier.isEmpty else { return nil }
+        return identifier
     }
 
     private func appendQuotedIdentifier(_ identifier: ByteSlice, to accum: StringBuilder) {
@@ -165,6 +175,8 @@ public class DocumentType: Node {
             pubSysKeySlice: attributes?.valueSliceCaseSensitive(DocumentType.PUB_SYS_KEY),
             publicIdSlice: attributes?.valueSliceCaseSensitive(DocumentType.PUBLIC_ID) ?? ByteSlice.empty,
             systemIdSlice: attributes?.valueSliceCaseSensitive(DocumentType.SYSTEM_ID) ?? ByteSlice.empty,
+            hasPublicIdentifier: hasPublicIdentifier,
+            hasSystemIdentifier: hasSystemIdentifier,
             baseUri: baseUri!
         )
 		return copy(clone: clone)
@@ -176,6 +188,8 @@ public class DocumentType: Node {
             pubSysKeySlice: attributes?.valueSliceCaseSensitive(DocumentType.PUB_SYS_KEY),
             publicIdSlice: attributes?.valueSliceCaseSensitive(DocumentType.PUBLIC_ID) ?? ByteSlice.empty,
             systemIdSlice: attributes?.valueSliceCaseSensitive(DocumentType.SYSTEM_ID) ?? ByteSlice.empty,
+            hasPublicIdentifier: hasPublicIdentifier,
+            hasSystemIdentifier: hasSystemIdentifier,
             baseUri: baseUri!
         )
 		return copy(clone: clone, parent: parent)
@@ -187,6 +201,8 @@ public class DocumentType: Node {
             pubSysKeySlice: attributes?.valueSliceCaseSensitive(DocumentType.PUB_SYS_KEY),
             publicIdSlice: attributes?.valueSliceCaseSensitive(DocumentType.PUBLIC_ID) ?? ByteSlice.empty,
             systemIdSlice: attributes?.valueSliceCaseSensitive(DocumentType.SYSTEM_ID) ?? ByteSlice.empty,
+            hasPublicIdentifier: hasPublicIdentifier,
+            hasSystemIdentifier: hasSystemIdentifier,
             baseUri: baseUri!
         )
         return copy(clone: clone, parent: parent, copyChildren: false, rebuildIndexes: false)

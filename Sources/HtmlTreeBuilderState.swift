@@ -216,6 +216,8 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                     pubSysKeySlice: d.getPubSysKeySlice(),
                     publicIdSlice: d.takePublicIdentifierSlice(),
                     systemIdSlice: d.takeSystemIdentifierSlice(),
+                    hasPublicIdentifier: d.hasPublicIdentifier,
+                    hasSystemIdentifier: d.hasSystemIdentifier,
                     baseUri: tb.getBaseUri()
                 )
                     //tb.settings.normalizeTag(d.getName()), d.getPublicIdentifier(), d.getSystemIdentifier(), tb.getBaseUri())

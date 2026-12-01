@@ -1739,6 +1739,7 @@ enum TokeniserState: TokeniserStateProtocol {
             }
             break
         case .DoctypePublicIdentifier_doubleQuoted:
+            t.doctypePending.hasPublicIdentifier = true
             let value = r.consumeToAnyOfThreeSlice(
                 TokeniserStateVars.quoteByte,
                 TokeniserStateVars.nullByte,
@@ -1782,6 +1783,7 @@ enum TokeniserState: TokeniserStateProtocol {
             }
             break
         case .DoctypePublicIdentifier_singleQuoted:
+            t.doctypePending.hasPublicIdentifier = true
             let value = r.consumeToAnyOfThreeSlice(
                 TokeniserStateVars.apostropheByte,
                 TokeniserStateVars.nullByte,
