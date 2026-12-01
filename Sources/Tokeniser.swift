@@ -12,7 +12,7 @@ final class Tokeniser {
     static let replacementChar: UnicodeScalar = "\u{FFFD}" // replaces null character
     // Inline "&" handling in Data/RCDATA state to avoid state transitions for character references.
     private static let notCharRefChars = ParsingStrings([UnicodeScalar.BackslashT, "\n", "\r", UnicodeScalar.BackslashF, " ", "<", UnicodeScalar.Ampersand])
-    private static let notNamedCharRefChars = ParsingStrings([UTF8Arrays.equalSign])
+    private static let notXmlAttributeCharRefChars = ParsingStrings([UTF8Arrays.equalSign, UTF8Arrays.hyphen, UTF8Arrays.underscore])
     private static let ampName = "amp".utf8Array
     private static let ltName = "lt".utf8Array
     private static let gtName = "gt".utf8Array
@@ -1027,8 +1027,16 @@ final class Tokeniser {
                     break
                 }
                 if hitNonAscii {
-                    reader.pos = start
-                    nameRef = reader.consumeLetterThenDigitSequenceSlice()
+                    if isXmlParser {
+                        reader.pos = start
+                        nameRef = reader.consumeLetterThenDigitSequenceSlice()
+                    } else {
+                        // HTML named character references use ASCII alphanumeric
+                        // names. A following Unicode letter is ordinary input,
+                        // and must not be folded into the entity name.
+                        reader.pos = j
+                        nameRef = reader.slice(start, j)
+                    }
                 } else {
                     reader.pos = j
                     nameRef = reader.slice(start, j)
@@ -1046,15 +1054,18 @@ final class Tokeniser {
                 return nil
             }
             if inAttribute {
-                if let byte = reader.currentByte(), byte < TokeniserStateVars.asciiUpperLimitByte {
-                    if TokeniserStateVars.isAsciiAlpha(byte) || Tokeniser.isAsciiDigit(byte) ||
-                        byte == TokeniserStateVars.equalSignByte {
-                        // don't want that to match
-                        reader.rewindToMark()
-                        return nil
-                    }
-                } else if (reader.matchesLetter() || reader.matchesDigit() || reader.matchesAny(Self.notNamedCharRefChars)) {
-                    // don't want that to match
+                let isAmbiguousInAttribute: Bool
+                if isXmlParser {
+                    isAmbiguousInAttribute = reader.matchesLetter() || reader.matchesDigit() ||
+                        reader.matchesAny(Self.notXmlAttributeCharRefChars)
+                } else if let byte = reader.currentByte(), byte < TokeniserStateVars.asciiUpperLimitByte {
+                    isAmbiguousInAttribute = TokeniserStateVars.isAsciiAlpha(byte) ||
+                        Tokeniser.isAsciiDigit(byte) || byte == TokeniserStateVars.equalSignByte
+                } else {
+                    isAmbiguousInAttribute = false
+                }
+                if isAmbiguousInAttribute {
+                    // HTML uses the ambiguous-ampersand check; keep XML's existing boundary behavior.
                     reader.rewindToMark()
                     return nil
                 }
