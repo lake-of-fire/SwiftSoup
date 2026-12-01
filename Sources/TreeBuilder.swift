@@ -113,6 +113,7 @@ public class TreeBuilder {
         
         initialiseParse(input, baseUri, errors, settings)
         try runParser()
+        try (self as? HtmlTreeBuilder)?.rebuildFormAssociationsIfNeeded()
         if !tracksSourceRanges, !pendingAttributeElements.isEmpty {
             for element in pendingAttributeElements {
                 element.attributes?.ensureMaterialized()
@@ -131,6 +132,7 @@ public class TreeBuilder {
 
         initialiseParse(input, owner: owner, baseUri, errors, settings)
         try runParser()
+        try (self as? HtmlTreeBuilder)?.rebuildFormAssociationsIfNeeded()
         if !tracksSourceRanges, !pendingAttributeElements.isEmpty {
             for element in pendingAttributeElements {
                 element.attributes?.ensureMaterialized()
