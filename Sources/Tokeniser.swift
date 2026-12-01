@@ -12,7 +12,7 @@ final class Tokeniser {
     static let replacementChar: UnicodeScalar = "\u{FFFD}" // replaces null character
     // Inline "&" handling in Data/RCDATA state to avoid state transitions for character references.
     private static let notCharRefChars = ParsingStrings([UnicodeScalar.BackslashT, "\n", "\r", UnicodeScalar.BackslashF, " ", "<", UnicodeScalar.Ampersand])
-    private static let notNamedCharRefChars = ParsingStrings([UTF8Arrays.equalSign, UTF8Arrays.hyphen, UTF8Arrays.underscore])
+    private static let notNamedCharRefChars = ParsingStrings([UTF8Arrays.equalSign])
     private static let ampName = "amp".utf8Array
     private static let ltName = "lt".utf8Array
     private static let gtName = "gt".utf8Array
@@ -822,9 +822,7 @@ final class Tokeniser {
                     if c == UTF8Arrays.semicolon[0] { // ";"
                         break
                     }
-                    if c == TokeniserStateVars.equalSignByte ||
-                        c == TokeniserStateVars.hyphenByte ||
-                        c == UTF8Arrays.underscore[0] {
+                    if c == TokeniserStateVars.equalSignByte {
                         // Fast reject for attribute values like "&token=..." which can't form a character reference.
                         return nil
                     }
@@ -967,7 +965,7 @@ final class Tokeniser {
                     if TokeniserStateVars.isAsciiAlpha(nb) || Tokeniser.isAsciiDigit(nb) {
                         return nil // not an exact match
                     }
-                if inAttribute && (nb == TokeniserStateVars.equalSignByte || nb == TokeniserStateVars.hyphenByte || nb == TokeniserStateVars.underscoreByte) {
+                if inAttribute && nb == TokeniserStateVars.equalSignByte {
                     return nil
                 }
             }
@@ -1050,9 +1048,7 @@ final class Tokeniser {
             if inAttribute {
                 if let byte = reader.currentByte(), byte < TokeniserStateVars.asciiUpperLimitByte {
                     if TokeniserStateVars.isAsciiAlpha(byte) || Tokeniser.isAsciiDigit(byte) ||
-                        byte == TokeniserStateVars.equalSignByte ||
-                        byte == TokeniserStateVars.hyphenByte ||
-                        byte == TokeniserStateVars.underscoreByte {
+                        byte == TokeniserStateVars.equalSignByte {
                         // don't want that to match
                         reader.rewindToMark()
                         return nil
