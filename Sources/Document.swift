@@ -123,7 +123,7 @@ open class Document: Element {
      */
     public func title()throws->String {
         // title is a preserve whitespace tag (for document output), but normalised here
-        let titleEl: Element? = try getElementsByTag("title").first()
+        let titleEl = htmlTitleElement()
         return titleEl != nil ? try StringUtil.normaliseWhitespace(titleEl!.text()).trim() : ""
     }
 
@@ -133,11 +133,19 @@ open class Document: Element {
      - parameter title: string to set as title
      */
     public func title(_ title: String)throws {
-        let titleEl: Element? = try getElementsByTag("title").first()
+        let titleEl = htmlTitleElement()
         if (titleEl == nil) { // add to head
             try head()?.appendElement("title").text(title)
         } else {
             try titleEl?.text(title)
+        }
+    }
+
+    /// The document title belongs to an HTML title child of the HTML head.
+    /// Foreign-content elements can also be named `title` (for example SVG).
+    private func htmlTitleElement() -> Element? {
+        head()?.children().array().first {
+            $0.namespace() == .html && $0.tagNameNormal() == "title"
         }
     }
 
