@@ -348,6 +348,40 @@ open class Evaluator: @unchecked Sendable {
     }
 
     /**
+     Evaluator for the CSS `|=` attribute selector (exact value or value followed by a hyphen).
+     */
+    public final class AttributeWithValueDashMatch: AttributeKeyPair, @unchecked Sendable {
+        public override init(_ key: String, _ value: String) throws {
+            try super.init(key, value)
+        }
+
+        public override func matches(_ root: Element, _ element: Element) throws -> Bool {
+            if let slice = element.attrSlice(keyBytes) {
+                return dashMatches(slice.toArray())
+            }
+            if !Element.isAbsAttributeKey(keyBytes) {
+                return false
+            }
+            let bytes = try element.attr(keyBytes)
+            guard !bytes.isEmpty else { return false }
+            return dashMatches(bytes)
+        }
+
+        private func dashMatches(_ candidate: [UInt8]) -> Bool {
+            if candidate.count == valueBytes.count {
+                return valueBytes.equalsIgnoreCase(string: candidate)
+            }
+            guard candidate.count > valueBytes.count,
+                  candidate[valueBytes.count] == 0x2D else { return false }
+            return valueBytes.equalsIgnoreCase(string: Array(candidate.prefix(valueBytes.count)))
+        }
+
+        public override func toString() -> String {
+            return "[\(key)|=\(value)]"
+        }
+    }
+
+    /**
      * Evaluator for attribute name/value matching (value prefix)
      */
     public final class AttributeWithValueStarting: AttributeKeyPair, @unchecked Sendable {
