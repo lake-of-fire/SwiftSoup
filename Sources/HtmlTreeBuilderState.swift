@@ -2684,8 +2684,8 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
     fileprivate final class Constants {
         fileprivate static let InBodyStartToHead = ParsingStrings(["base", "basefont", "bgsound", "command", "link", "meta", "noframes", "script", "style", "template", "title"])
         fileprivate static let InBodyStartPClosers = ParsingStrings(["address", "article", "aside", "blockquote", "center", "details", "dir", "div", "dl",
-                                                                "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "menu", "nav", "ol",
-                                                                "p", "section", "summary", "ul"])
+                                                                "dialog", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "menu", "nav", "ol",
+                                                                "main", "p", "search", "section", "summary", "ul"])
         fileprivate static let Headings = ParsingStrings(["h1", "h2", "h3", "h4", "h5", "h6"])
         fileprivate static let InBodyStartPreListing = ParsingStrings(["pre", "listing"])
         fileprivate static let InBodyStartLiBreakers = ParsingStrings(["address", "div", "p"])
