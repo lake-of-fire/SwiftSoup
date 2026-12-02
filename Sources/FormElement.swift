@@ -67,6 +67,11 @@ public class FormElement: Element {
         return self
     }
 
+    /// Reset parser-built associations before the final document-order pass.
+    internal func clearElementsForParse() {
+        _elements = Elements()
+    }
+
 	//todo:
     /**
      * Prepare to submit this form. A Connection object is created with the request set up from the form values. You

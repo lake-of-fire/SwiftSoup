@@ -62,6 +62,7 @@ class HtmlTreeBuilder: TreeBuilder {
     private var fragmentParsing: Bool = false // if parsing a fragment of html
     // Only true inside the private fragment parse loop, not manual token processing.
     private var constructingFragment: Bool = false
+    private var hasExplicitFormAssociation: Bool = false
 
     private var stackTrackingDirty: Bool = false
     private var stackUnknownTagIdCount: Int = 0
@@ -95,6 +96,7 @@ class HtmlTreeBuilder: TreeBuilder {
         ignoreNextLineFeed = false
         fragmentParsing = false
         constructingFragment = false
+        hasExplicitFormAssociation = false
         currentToken = nil
     }
 
@@ -656,6 +658,9 @@ class HtmlTreeBuilder: TreeBuilder {
         
         // connect form controls to their form element
         if let n = (node as? Element), n.tag().isFormListed(), !hasTemplateMode() {
+            if n.hasAttr(UTF8Arrays.form) {
+                hasExplicitFormAssociation = true
+            }
             formElement?.addElement(n)
         }
     }
@@ -1362,6 +1367,56 @@ class HtmlTreeBuilder: TreeBuilder {
     
     func setFormElement(_ formElement: FormElement?) {
         self.formElement = formElement
+    }
+
+    /// Rebuild listed-control ownership when the HTML `form` attribute was used.
+    /// It may point forward to a form not parsed yet, and it overrides an
+    /// ancestor form selected while tokens were being inserted.
+    func rebuildFormAssociationsIfNeeded() throws {
+        guard hasExplicitFormAssociation else { return }
+
+        let elements = try doc.getAllElements().array()
+        for element in elements where !isInsideHTMLTemplate(element) {
+            (element as? FormElement)?.clearElementsForParse()
+        }
+
+        for control in elements where control.tag().isFormListed() && !isInsideHTMLTemplate(control) {
+            let owner: FormElement?
+            if control.hasAttr(UTF8Arrays.form) {
+                guard let formIDBytes = try? control.attr(UTF8Arrays.form),
+                      let formID = String(bytes: formIDBytes, encoding: .utf8), !formID.isEmpty,
+                      let referenced = elements.first(where: {
+                          $0.id() == formID && !isInsideHTMLTemplate($0)
+                      }),
+                      let form = referenced as? FormElement else {
+                    continue
+                }
+                owner = form
+            } else {
+                var ancestor = control.parent()
+                var ancestorForm: FormElement?
+                while let current = ancestor {
+                    if let form = current as? FormElement {
+                        ancestorForm = form
+                        break
+                    }
+                    ancestor = current.parent()
+                }
+                owner = ancestorForm
+            }
+            owner?.addElement(control)
+        }
+    }
+
+    private func isInsideHTMLTemplate(_ element: Element) -> Bool {
+        var ancestor: Element? = element
+        while let current = ancestor {
+            if current.namespace() == .html && current.tagNameNormal() == "template" {
+                return true
+            }
+            ancestor = current.parent()
+        }
+        return false
     }
     
     func newPendingTableCharacters() {
