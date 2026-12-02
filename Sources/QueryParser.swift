@@ -12,7 +12,6 @@ import Foundation
  * Parses a CSS selector into an Evaluator tree.
  */
 public class QueryParser {
-    private static let combinators: [String]  = [",", ">", "+", "~", " "]
     private static let AttributeEvals: [String]  = ["=", "!=", "^=", "$=", "*=", "~=", "|="]
 
     /// Mutex lock for the cache instance.

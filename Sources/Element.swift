@@ -1149,9 +1149,13 @@ open class Element: Node {
                 return "#" + Element.cssEscapeIdentifier(elementId) + descendantSegments.reversed().joined()
             }
 
-            // Translate HTML namespace ns:tag to CSS namespace syntax ns|tag
-            let tagName = current.tagName().replacingOccurrences(of: ":", with: "|")
-            var selector = tagName
+            // Escape each name while retaining ns|tag syntax for namespaces.
+            // A literal dot in a tag must not become a class selector.
+            let tagName = current.tagName()
+            let nameParts = tagName.components(separatedBy: ":")
+            var selector = nameParts.allSatisfy { !$0.isEmpty }
+                ? nameParts.map(Element.cssEscapeIdentifier).joined(separator: "|")
+                : Element.cssEscapeIdentifier(tagName)
             let classes = try current.classNames().map(Element.cssEscapeIdentifier).joined(separator: ".")
             if !classes.isEmpty {
                 selector.append(".")
