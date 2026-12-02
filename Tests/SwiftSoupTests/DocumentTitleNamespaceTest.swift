@@ -11,4 +11,15 @@ final class DocumentTitleNamespaceTest: XCTestCase {
         XCTAssertEqual("Page", try doc.head()?.select("title").text())
         XCTAssertEqual("Graphic", try doc.getElementById("graphic")?.text())
     }
+
+    func testHtmlTitleOutsideHeadIsUsedAfterForeignTitle() throws {
+        let doc = try SwiftSoup.parse("<body><svg><title>icon</title></svg><title>page</title></body>")
+
+        XCTAssertEqual("page", try doc.title())
+        try doc.title("Updated")
+
+        XCTAssertEqual("icon", try doc.select("svg title").text())
+        XCTAssertEqual("Updated", try doc.getElementsByTag("title").array()
+            .first { $0.namespace() == .html }?.text())
+    }
 }
