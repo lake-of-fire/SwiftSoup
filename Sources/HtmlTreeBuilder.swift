@@ -1385,7 +1385,9 @@ class HtmlTreeBuilder: TreeBuilder {
             if control.hasAttr(UTF8Arrays.form) {
                 guard let formIDBytes = try? control.attr(UTF8Arrays.form),
                       let formID = String(bytes: formIDBytes, encoding: .utf8), !formID.isEmpty,
-                      let referenced = try? doc.getElementById(formID),
+                      let referenced = elements.first(where: {
+                          $0.id() == formID && !isInsideHTMLTemplate($0)
+                      }),
                       let form = referenced as? FormElement else {
                     continue
                 }

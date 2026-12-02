@@ -24,4 +24,11 @@ final class FormAttributeAssociationTest: XCTestCase {
 
         XCTAssertEqual(form.elements().array().map { $0.id() }, ["external", "live"])
     }
+
+    func testFormReferenceSkipsDuplicateIdsInsideTemplateContents() throws {
+        let doc = try SwiftSoup.parse("<input id='external' form='target'><template><form id='target'><input id='draft'></form></template><form id='target'><input id='live'></form>")
+        let liveForm = try XCTUnwrap(doc.select("body > form").first() as? FormElement)
+
+        XCTAssertEqual(liveForm.elements().array().map { $0.id() }, ["external", "live"])
+    }
 }
