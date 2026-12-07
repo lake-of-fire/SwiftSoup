@@ -146,7 +146,7 @@ open class Attributes: NSCopying {
     internal var pendingAttributesCount: Int = 0
     
     @usableFromInline
-    internal weak var ownerNode: Node?
+    internal unowned(unsafe) var ownerNode: Node?
     internal var additionalOwnerNodes: [Weak<Node>]? = nil
 
     // Retain the existing single-owner fast path for targeted internal invalidation.
@@ -1231,21 +1231,20 @@ open class Attributes: NSCopying {
             hasValue = true
             valueSlice = ByteSlice.fromArray(bytes)
         }
-        let keyLower = keySlice.lowercased()
-        let isImplicitBoolean = {
-            switch attr.value {
-            case .none: return true
-            default: return false
-            }
-        }()
-        let isBoolean = isImplicitBoolean || Attribute.booleanAttributes.contains(keyLower)
-
         var shouldCollapse = false
-        if out.syntax() == OutputSettings.Syntax.html && isBoolean {
-            if !hasValue {
-                shouldCollapse = true
-            } else if let valueSlice {
-                shouldCollapse = valueSlice.isEmpty
+        if out.syntax() == OutputSettings.Syntax.html {
+            let isImplicitBoolean: Bool
+            switch attr.value {
+            case .none: isImplicitBoolean = true
+            default: isImplicitBoolean = false
+            }
+            let isBoolean = isImplicitBoolean || Attribute.booleanAttributes.contains(keySlice.lowercased())
+            if isBoolean {
+                if !hasValue {
+                    shouldCollapse = true
+                } else if let valueSlice {
+                    shouldCollapse = valueSlice.isEmpty
+                }
             }
         }
 

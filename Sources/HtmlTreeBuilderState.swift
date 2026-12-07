@@ -1256,7 +1256,6 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                             }
 
                             let replacement: Element = try Element(Tag.valueOf(node!.nodeNameUTF8(), ParseSettings.preserveCase), tb.getBaseUri())
-                            replacement.treeBuilder = tb
                             // case will follow the original node (so honours ParseSettings)
                             try tb.replaceActiveFormattingElement(node!, replacement)
                             try tb.replaceOnStack(node!, replacement)
@@ -1287,7 +1286,6 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         }
 
                         let adopter: Element = Element(formatEl!.tag(), tb.getBaseUri())
-                        adopter.treeBuilder = tb
                         adopter.getAttributes()?.addAll(incoming: formatEl!.getAttributes())
                         let childNodes: [Node] = furthestBlock!.getChildNodes()
                         for childNode: Node in childNodes {
