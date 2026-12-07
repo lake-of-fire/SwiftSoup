@@ -6,7 +6,7 @@
 //
 
 import XCTest
-import SwiftSoup
+@testable import SwiftSoup
 
 class XmlTreeBuilderTest: XCTestCase {
     private let issue309Xml = """
@@ -276,6 +276,107 @@ class XmlTreeBuilderTest: XCTestCase {
     func testNilReplaceInQueue() throws {
         let html: String = "<TABLE><TBODY><TR><TD></TD><TD><FONT color=#000000 size=1><I><FONT size=5><P align=center></FONT></I></FONT>&nbsp;</P></TD></TR></TBODY></TABLE></TD></TR></TBODY></TABLE></DIV></DIV></DIV><BLOCKQUOTE></BLOCKQUOTE><DIV style=\"FONT: 10pt Courier New\"><BR><BR>&nbsp;</DIV></BODY></HTML>"
         _ = try SwiftSoup.parse(html)
+    }
+
+    func testXmlNamespaceScopingAndLazyAttributes() throws {
+        let xml = """
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:s="http://www.w3.org/2000/svg">
+          <body class="ebook">
+            <p data-id="1">text</p>
+            <svg xmlns="http://www.w3.org/2000/svg"><rect/><g xmlns=""><custom/></g><circle/></svg>
+            <s:path/>
+            <m:math xmlns:m="http://www.w3.org/1998/Math/MathML"><m:mi/></m:math>
+            <math xmlns="http://www.w3.org/1998/Math/MathML"/>
+            <span class="after"/>
+          </body>
+        </html>
+        """
+        let doc = try SwiftSoup.parse(xml, "", Parser.xmlParser())
+        let html = try XCTUnwrap(doc.child(0))
+        let body = try XCTUnwrap(html.child(0))
+        let p = try XCTUnwrap(body.child(0))
+        let svg = try XCTUnwrap(body.child(1))
+        let rect = try XCTUnwrap(svg.child(0))
+        let g = try XCTUnwrap(svg.child(1))
+        let custom = try XCTUnwrap(g.child(0))
+        let circle = try XCTUnwrap(svg.child(2))
+        let prefixedPath = try XCTUnwrap(body.child(2))
+        let mathContainer = try XCTUnwrap(body.child(3))
+        let mathMi = try XCTUnwrap(mathContainer.child(0))
+        let selfClosingMath = try XCTUnwrap(body.child(4))
+        let trailingSpan = try XCTUnwrap(body.child(5))
+
+        XCTAssertEqual(html.namespace(), .html)
+        XCTAssertEqual(body.namespace(), .html)
+        XCTAssertEqual(p.namespace(), .html)
+        // Non-xmlns elements keep deferred pendingAttributes unmaterialized.
+        XCTAssertNotNil(p.attributes?.pendingAttributes)
+        XCTAssertEqual(svg.namespace(), .svg)
+        XCTAssertEqual(rect.namespace(), .svg)
+        XCTAssertEqual(g.namespace(), .other)
+        XCTAssertEqual(custom.namespace(), .other)
+        XCTAssertEqual(circle.namespace(), .svg)
+        XCTAssertEqual(prefixedPath.namespace(), .svg)
+        XCTAssertEqual(mathContainer.namespace(), .mathml)
+        XCTAssertEqual(mathMi.namespace(), .mathml)
+        XCTAssertEqual(selfClosingMath.namespace(), .mathml)
+        XCTAssertEqual(trailingSpan.namespace(), .html)
+    }
+
+    func testBogusXmlCommentsDoNotCrashOrTruncate() throws {
+        for xml in ["<??><root/>", "<! ><root/>", "<?1?><root/>"] {
+            let doc = try SwiftSoup.parse(xml, "", Parser.xmlParser())
+            XCTAssertEqual(try doc.select("root").size(), 1, xml)
+        }
+        let declDoc = try SwiftSoup.parse("<?foo><root/>", "", Parser.xmlParser())
+        let decl = try XCTUnwrap(declDoc.getChildNodes().first as? XmlDeclaration)
+        XCTAssertEqual(decl.name(), "foo")
+    }
+
+    func testRetainedChildAndAttributesClearBackReferencesOnParentDeinit() throws {
+        var retainedChild: Element?
+        var retainedGrandchild: Element?
+        var retainedAttrs: Attributes?
+        try autoreleasepool {
+            let doc = try SwiftSoup.parse(
+                "<html><body><div class=\"box\"><p id=\"p1\"><span>hi</span></p></div></body></html>",
+                "",
+                Parser.xmlParser()
+            )
+            let div = try XCTUnwrap(doc.select("div").first())
+            retainedAttrs = div.getAttributes()
+            retainedChild = try XCTUnwrap(doc.select("p").first())
+            retainedGrandchild = try XCTUnwrap(doc.select("span").first())
+            XCTAssertNotNil(retainedChild?.parentNode)
+            XCTAssertNotNil(retainedAttrs?.ownerNode)
+        }
+        // Parent Document & div deinitialized: surviving child clears parentNode,
+        // surviving grandchild keeps its live parentNode (p), and div's Attributes clears ownerNode.
+        XCTAssertNil(retainedChild?.parentNode)
+        XCTAssertTrue(retainedGrandchild?.parentNode === retainedChild)
+        XCTAssertNil(retainedAttrs?.ownerNode)
+        try retainedAttrs?.put("data-after", "ok")
+        XCTAssertEqual(retainedAttrs?.get(key: "data-after"), "ok")
+    }
+
+    func testDetachedCopyAndSetParentNodeDoNotDangleOnParentDeinit() throws {
+        var detachedCopy: Node?
+        var manuallyParented: Element?
+        try autoreleasepool {
+            let tempParent = try Element(Tag.valueOf("div"), "")
+            let source = try Element(Tag.valueOf("span"), "")
+            detachedCopy = source.copy(parent: tempParent)
+            XCTAssertTrue(detachedCopy?.parentNode === tempParent)
+
+            let child = try Element(Tag.valueOf("b"), "")
+            try child.setParentNode(tempParent)
+            XCTAssertTrue(child.parentNode === tempParent)
+            manuallyParented = child
+        }
+        // tempParent deallocated without owning either node in childNodes;
+        // both weak detached back-references must nil out safely.
+        XCTAssertNil(detachedCopy?.parentNode)
+        XCTAssertNil(manuallyParented?.parentNode)
     }
 
 }

@@ -44,15 +44,19 @@ public class TreeBuilder {
     @inline(__always)
     func beginBulkAppend() {
         isBulkBuilding = true
+        doc.isBulkBuilding = true
     }
     
     @inline(__always)
     func endBulkAppend() {
         isBulkBuilding = false
+        doc.isBulkBuilding = false
     }
     
     public func initialiseParse(_ input: [UInt8], _ baseUri: [UInt8], _ errors: ParseErrorList, _ settings: ParseSettings) {
-        doc = Document(baseUri)
+        let trimmedBaseUri = baseUri.isEmpty ? baseUri : baseUri.trim()
+        doc = Document(trimmedBaseUri)
+        doc.isBulkBuilding = isBulkBuilding
         tracksSourceRanges = settings.tracksSourceRanges()
         if tracksSourceRanges {
             doc.sourceBuffer = SourceBuffer(input, parsedAsXml: self is XmlTreeBuilder)
@@ -74,12 +78,14 @@ public class TreeBuilder {
                               isXmlParser: self is XmlTreeBuilder,
                               normalizesHtmlNumericReferences: !(self is XmlTreeBuilder))
         stack = Array<Element>()
-        self.baseUri = baseUri
+        self.baseUri = trimmedBaseUri
         pendingAttributeElements.removeAll(keepingCapacity: true)
     }
 
     public func initialiseParse(_ input: UnsafeBufferPointer<UInt8>, owner: AnyObject?, _ baseUri: [UInt8], _ errors: ParseErrorList, _ settings: ParseSettings) {
-        doc = Document(baseUri)
+        let trimmedBaseUri = baseUri.isEmpty ? baseUri : baseUri.trim()
+        doc = Document(trimmedBaseUri)
+        doc.isBulkBuilding = isBulkBuilding
         tracksSourceRanges = settings.tracksSourceRanges()
         if tracksSourceRanges {
             let copied = Array(input)
@@ -97,16 +103,13 @@ public class TreeBuilder {
                               isXmlParser: self is XmlTreeBuilder,
                               normalizesHtmlNumericReferences: !(self is XmlTreeBuilder))
         stack = Array<Element>()
-        self.baseUri = baseUri
+        self.baseUri = trimmedBaseUri
         pendingAttributeElements.removeAll(keepingCapacity: true)
     }
     
     func parse(_ input: [UInt8], _ baseUri: [UInt8],
                _ errors: ParseErrorList,
                _ settings: ParseSettings) throws -> Document {
-        // Associate builder for node-level checks
-        doc.treeBuilder = self
-        
         // Suppress per-append index invalidation; rebuild once at end
         beginBulkAppend()
         defer { endBulkAppend() }
@@ -125,7 +128,6 @@ public class TreeBuilder {
     func parse(_ input: UnsafeBufferPointer<UInt8>, owner: AnyObject?, _ baseUri: [UInt8],
                _ errors: ParseErrorList,
                _ settings: ParseSettings) throws -> Document {
-        doc.treeBuilder = self
         beginBulkAppend()
         defer { endBulkAppend() }
 

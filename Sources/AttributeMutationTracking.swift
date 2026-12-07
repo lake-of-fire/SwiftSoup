@@ -63,6 +63,31 @@ internal extension Attributes {
     }
 
     @usableFromInline
+    func removeOwner(_ node: Node) {
+        if ownerNode === node {
+            ownerNode = nil
+            if var extra = additionalOwnerNodes {
+                while !extra.isEmpty {
+                    let candidate = extra.removeFirst().value
+                    if let candidate, candidate !== node, candidate.attributes === self {
+                        ownerNode = candidate
+                        break
+                    }
+                }
+                additionalOwnerNodes = extra.isEmpty ? nil : extra
+            }
+        } else if additionalOwnerNodes != nil {
+            additionalOwnerNodes?.removeAll { reference in
+                guard let existing = reference.value else { return true }
+                return existing === node || existing.attributes !== self
+            }
+            if additionalOwnerNodes?.isEmpty == true {
+                additionalOwnerNodes = nil
+            }
+        }
+    }
+
+    @usableFromInline
     func notifyMutationOwners() {
         // Shared collections may outlive their nodes. Release expired observer
         // boxes and restore the single-owner fast path when the primary expires.
