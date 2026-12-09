@@ -215,7 +215,12 @@ open class Document: Element {
 
     // merge multiple <head> or <body> contents into one, delete the remainder, and ensure they are owned by <html>
     private func normaliseStructure(_ tag: [UInt8], _ htmlEl: Element) throws {
-        let elements: Elements = try self.getElementsByTag(tag)
+        // In HTML documents, same-named elements inside SVG/MathML are not
+        // duplicate document structure. XML documents retain name-based
+        // normalization because they do not use HTML namespaces.
+        let elements = Elements(try self.getElementsByTag(tag).array().filter {
+            parsedAsXml || $0.namespace() == .html
+        })
         let master: Element? = elements.first() // will always be available as created above if not existent
         if (elements.size() > 1) { // dupes, move contents to master
             var toMove: Array<Node> = Array<Node>()
