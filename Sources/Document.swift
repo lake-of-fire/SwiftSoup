@@ -244,8 +244,12 @@ open class Document: Element {
         var pending: [Node] = [node]
         while let current = pending.popLast() {
             if current.nodeNameUTF8() == tag {
-                if let element = current as? Element { return element }
-                // A matching non-element name pruned that branch in the old walk.
+                if let element = current as? Element,
+                   (parsedAsXml || element.namespace() == .html) {
+                    return element
+                }
+                // A matching non-element or foreign element pruned that branch
+                // in the old walk, so do not search inside it.
                 continue
             }
             pending.append(contentsOf: current.childNodes.reversed())
