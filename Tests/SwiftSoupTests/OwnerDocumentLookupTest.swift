@@ -71,6 +71,85 @@ final class OwnerDocumentLookupTest: XCTestCase {
         XCTAssertEqual(detached.getOutputSettings().prettyPrint(), reference.prettyPrint())
     }
 
+    func testTwoStepCrossDocumentMovePreservesOriginalSourceBuffer() throws {
+        let sourceHTML = "<div><p data-k=\"orig\"><span>hello &amp; world</span></p></div>"
+        let targetHTML = "<section><article>XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX</article></section>"
+
+        // 1. remove() then appendChild()
+        do {
+            let oldDoc = try SwiftSoup.parse(sourceHTML)
+            let newDoc = try SwiftSoup.parse(targetHTML)
+            newDoc.outputSettings().prettyPrint(pretty: false)
+
+            let paragraph = try XCTUnwrap(oldDoc.select("p").first())
+            let span = try XCTUnwrap(paragraph.select("span").first())
+            let text = span.childNode(0)
+
+            try paragraph.remove()
+            try XCTUnwrap(newDoc.body()).appendChild(paragraph)
+
+            XCTAssertEqual(try paragraph.outerHtml(), "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(try span.outerHtml(), "<span>hello &amp; world</span>")
+            XCTAssertEqual(paragraph.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+            XCTAssertEqual(text.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "hello &amp; world")
+        }
+
+        // 2. replaceChild() detaches old node, then appendChild() to another document
+        do {
+            let oldDoc = try SwiftSoup.parse(sourceHTML)
+            let newDoc = try SwiftSoup.parse(targetHTML)
+            newDoc.outputSettings().prettyPrint(pretty: false)
+
+            let div = try XCTUnwrap(oldDoc.select("div").first())
+            let paragraph = try XCTUnwrap(div.select("p").first())
+            let span = try XCTUnwrap(paragraph.select("span").first())
+            let replacement = try Element(Tag.valueOf("b"), "")
+            try div.replaceChild(paragraph, replacement)
+            try XCTUnwrap(newDoc.body()).appendChild(paragraph)
+
+            XCTAssertEqual(try paragraph.outerHtml(), "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(try span.outerHtml(), "<span>hello &amp; world</span>")
+            XCTAssertEqual(paragraph.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+        }
+
+        // 3. Element.empty() detaches children, then appendChild() to another document
+        do {
+            let oldDoc = try SwiftSoup.parse(sourceHTML)
+            let newDoc = try SwiftSoup.parse(targetHTML)
+            newDoc.outputSettings().prettyPrint(pretty: false)
+
+            let div = try XCTUnwrap(oldDoc.select("div").first())
+            let paragraph = try XCTUnwrap(div.select("p").first())
+            let span = try XCTUnwrap(paragraph.select("span").first())
+            div.empty()
+            try XCTUnwrap(newDoc.body()).appendChild(paragraph)
+
+            XCTAssertEqual(try paragraph.outerHtml(), "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(try span.outerHtml(), "<span>hello &amp; world</span>")
+            XCTAssertEqual(paragraph.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+        }
+
+        // 4. Intermediate adoption into a detached element, then appendChild() to another document
+        do {
+            let oldDoc = try SwiftSoup.parse(sourceHTML)
+            let newDoc = try SwiftSoup.parse(targetHTML)
+            newDoc.outputSettings().prettyPrint(pretty: false)
+
+            let paragraph = try XCTUnwrap(oldDoc.select("p").first())
+            let span = try XCTUnwrap(paragraph.select("span").first())
+            let wrapper = try Element(Tag.valueOf("aside"), "")
+            try wrapper.appendChild(paragraph)
+            try XCTUnwrap(newDoc.body()).appendChild(wrapper)
+
+            XCTAssertEqual(try paragraph.outerHtml(), "<p data-k=\"orig\"><span>hello &amp; world</span></p>")
+            XCTAssertEqual(try span.outerHtml(), "<span>hello &amp; world</span>")
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+        }
+    }
+
     private final class RedirectElement: Element {
         var redirect: Document?
         override func ownerDocument() -> Document? { redirect }

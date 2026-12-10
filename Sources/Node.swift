@@ -232,6 +232,7 @@ open class Node: Equatable, Hashable {
     private func tearDownChildNodesIteratively() {
         attributes?.removeOwner(self)
         if childNodes.isEmpty { return }
+        let docSourceBuffer = (self is Document) ? self.sourceBuffer : nil
         var stack = childNodes
         childNodes.removeAll(keepingCapacity: false)
         for child in stack {
@@ -252,6 +253,8 @@ open class Node: Equatable, Hashable {
                     stack.append(contentsOf: node.childNodes)
                     node.childNodes.removeAll(keepingCapacity: false)
                 }
+            } else if let docSourceBuffer {
+                node.preserveSourceBuffer(docSourceBuffer)
             }
             // `node` leaves scope here: if it was uniquely held it deinits now,
             // with an already-empty `childNodes`, so no recursion occurs.
@@ -931,18 +934,11 @@ open class Node: Equatable, Hashable {
     }
     
     @inline(__always)
-    @usableFromInline
-    internal func preserveSourceBufferAcrossDocumentAdoption(to newParent: Node) {
-        guard let oldDoc = ownerDocumentForInternalLookup(),
-              let newDoc = newParent.ownerDocumentForInternalLookup(),
-              oldDoc !== newDoc,
-              let oldSourceBuffer = oldDoc.sourceBuffer else {
-            return
-        }
+    internal func preserveSourceBuffer(_ sourceBuffer: SourceBuffer) {
         var stack: [Node] = [self]
         while let current = stack.popLast() {
-            if current.sourceBuffer == nil {
-                current.sourceBuffer = oldSourceBuffer
+            if current.sourceBuffer == nil, current.sourceRange != nil {
+                current.sourceBuffer = sourceBuffer
             }
             if !current.childNodes.isEmpty {
                 stack.append(contentsOf: current.childNodes)
@@ -951,11 +947,33 @@ open class Node: Equatable, Hashable {
     }
 
     @inline(__always)
+    @usableFromInline
+    internal func preserveSourceBufferBeforeDetachment(from parent: Node) {
+        guard let oldSourceBuffer = parent.ownerDocumentForInternalLookup()?.sourceBuffer else {
+            return
+        }
+        preserveSourceBuffer(oldSourceBuffer)
+    }
+
+    @inline(__always)
+    @usableFromInline
+    internal func preserveSourceBufferAcrossDocumentAdoption(to newParent: Node) {
+        guard let oldDoc = ownerDocumentForInternalLookup(),
+              let oldSourceBuffer = oldDoc.sourceBuffer else {
+            return
+        }
+        if let newDoc = newParent.ownerDocumentForInternalLookup(), oldDoc === newDoc {
+            return
+        }
+        preserveSourceBuffer(oldSourceBuffer)
+    }
+
+    @inline(__always)
     public func setParentNode(_ parentNode: Node) throws {
         try parentNode.validateChildInsertion(self)
-        if (self.parentNode != nil) {
+        if let oldParent = self.parentNode {
             preserveSourceBufferAcrossDocumentAdoption(to: parentNode)
-            try self.parentNode?.removeChild(self)
+            try oldParent.removeChild(self, preserveSourceBufferOnDetachment: false)
         }
         self.parentNode = parentNode
     }
@@ -966,10 +984,11 @@ open class Node: Equatable, Hashable {
         try Validate.notNull(obj: input)
         guard out !== input else { return }
         try validateChildInsertion(input)
-        if (input.parentNode != nil) {
+        if let inputParent = input.parentNode {
             input.preserveSourceBufferAcrossDocumentAdoption(to: self)
-            try input.parentNode?.removeChild(input)
+            try inputParent.removeChild(input, preserveSourceBufferOnDetachment: false)
         }
+        out.preserveSourceBufferBeforeDetachment(from: self)
         
         let index: Int = out.siblingIndex
         childNodes[index] = input
@@ -987,7 +1006,15 @@ open class Node: Equatable, Hashable {
     
     @inlinable
     public func removeChild(_ out: Node) throws {
+        try removeChild(out, preserveSourceBufferOnDetachment: true)
+    }
+
+    @usableFromInline
+    internal func removeChild(_ out: Node, preserveSourceBufferOnDetachment: Bool) throws {
         try Validate.isTrue(val: out.parentNode === self)
+        if preserveSourceBufferOnDetachment {
+            out.preserveSourceBufferBeforeDetachment(from: self)
+        }
         let index: Int = out.siblingIndex
         childNodes.remove(at: index)
         reindexChildren(index)
@@ -1057,9 +1084,9 @@ open class Node: Equatable, Hashable {
     @usableFromInline
     internal func reparentChildOwned(_ child: Node) throws {
         try validateChildInsertion(child)
-        if child.parentNode != nil {
+        if let oldParent = child.parentNode {
             child.preserveSourceBufferAcrossDocumentAdoption(to: self)
-            try child.parentNode?.removeChild(child)
+            try oldParent.removeChild(child, preserveSourceBufferOnDetachment: false)
         }
         child.setOwnedParentNode(self)
     }
