@@ -257,7 +257,7 @@ internal extension Attributes {
         } else if var extra = additionalOwnerNodes {
             let nodeId = ObjectIdentifier(node)
             if let slot = additionalOwnerNodeIndex?[nodeId], slot < extra.count {
-                if extra[slot].value === node {
+                if extra[slot].value == nil || extra[slot].value === node {
                     let lastIndex = extra.count - 1
                     if slot != lastIndex {
                         let moved = extra[lastIndex]
