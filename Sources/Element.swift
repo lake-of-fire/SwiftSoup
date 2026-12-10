@@ -1097,10 +1097,16 @@ open class Element: Node {
     @inline(__always)
     public func empty() -> Element {
         guard !childNodes.isEmpty else { return self }
+        let oldSourceBuffer = ownerDocumentForInternalLookup()?.sourceBuffer
         markQueryIndexesDirty()
         // Retained children remain valid independent subtrees, not phantom
         // members of this element with obsolete sibling positions.
-        for child in childNodes { child.parentNode = nil }
+        for child in childNodes {
+            if let oldSourceBuffer {
+                child.preserveSourceBuffer(oldSourceBuffer)
+            }
+            child.parentNode = nil
+        }
         childNodes.removeAll()
         bumpTextMutationVersion()
         markSourceDirty()
