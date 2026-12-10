@@ -232,15 +232,34 @@ open class Node: Equatable, Hashable {
     private func tearDownChildNodesIteratively() {
         attributes?.removeOwner(self)
         (self as? Element)?.selectorResultCache = nil
-        if childNodes.isEmpty { return }
-        let docSourceBuffer = (self is Document) ? self.sourceBuffer : nil
-        var stack = childNodes
-        childNodes.removeAll(keepingCapacity: false)
-        for child in stack {
-            if child._parentNode === self {
-                child._parentNode = nil
+        var stack: [Node]
+        if childNodes.isEmpty {
+            stack = []
+        } else {
+            stack = childNodes
+            childNodes.removeAll(keepingCapacity: false)
+            for child in stack {
+                if child._parentNode === self {
+                    child._parentNode = nil
+                }
+            }
+            stack.reverse()
+        }
+        if let form = self as? FormElement {
+            var associated = form.takeAssociatedElementsForTeardown()
+            while !associated.isEmpty {
+                var element = associated.removeLast()
+                if isKnownUniquelyReferenced(&element) {
+                    stack.append(element)
+                }
             }
         }
+        if stack.isEmpty { return }
+        struct WeakNodeBox {
+            weak var node: Node?
+        }
+        let docSourceBuffer = (self is Document) ? self.sourceBuffer : nil
+        var preserveCandidates: [WeakNodeBox] = []
         while !stack.isEmpty {
             var node = stack.removeLast()
             if isKnownUniquelyReferenced(&node) {
@@ -252,14 +271,28 @@ open class Node: Equatable, Hashable {
                             child._parentNode = nil
                         }
                     }
-                    stack.append(contentsOf: node.childNodes)
+                    stack.append(contentsOf: node.childNodes.reversed())
                     node.childNodes.removeAll(keepingCapacity: false)
                 }
-            } else if let docSourceBuffer {
-                node.preserveSourceBuffer(docSourceBuffer)
+                if let form = node as? FormElement {
+                    var associated = form.takeAssociatedElementsForTeardown()
+                    while !associated.isEmpty {
+                        var element = associated.removeLast()
+                        if isKnownUniquelyReferenced(&element) {
+                            stack.append(element)
+                        }
+                    }
+                }
+            } else if docSourceBuffer != nil {
+                preserveCandidates.append(WeakNodeBox(node: node))
             }
             // `node` leaves scope here: if it was uniquely held it deinits now,
             // with an already-empty `childNodes`, so no recursion occurs.
+        }
+        if let docSourceBuffer {
+            for candidate in preserveCandidates {
+                candidate.node?.preserveSourceBuffer(docSourceBuffer)
+            }
         }
     }
 

@@ -67,6 +67,20 @@ public class FormElement: Element {
         return self
     }
 
+    /// Releases this form's strong reference to its associated controls during
+    /// iterative teardown so `isKnownUniquelyReferenced` sees controls owned
+    /// only by the dying document. Returns the drained controls when this form
+    /// was the sole owner of `_elements` so already-popped controls can still
+    /// be torn down iteratively; leaves any externally retained `Elements`
+    /// instance untouched.
+    internal func takeAssociatedElementsForTeardown() -> [Element] {
+        guard !_elements.isEmpty() else { return [] }
+        var elements = _elements
+        _elements = Elements()
+        guard isKnownUniquelyReferenced(&elements) else { return [] }
+        return elements.array()
+    }
+
 	//todo:
     /**
      * Prepare to submit this form. A Connection object is created with the request set up from the form values. You
