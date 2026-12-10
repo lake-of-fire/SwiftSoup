@@ -270,6 +270,93 @@ final class OwnerDocumentLookupTest: XCTestCase {
         XCTAssertEqual(try retainedSpan.outerHtml(), "<span>hello &amp; world</span>")
     }
 
+    func testFormElementAndAssociatedControlsTearDownIterativelyAndPreserveRetainedNodes() throws {
+        // 1. Descendant controls inside <form>: dying form + controls deallocate cleanly,
+        // while a retained descendant inside an associated <fieldset> keeps its sourceBuffer
+        // and loses its dead parentNode.
+        do {
+            let html = "<form><fieldset><div class=\"wrap\"><span>hello &amp; form</span></div><input name=\"q\"></fieldset></form>"
+            var retainedSpan: Element!
+            weak var weakDoc: Document?
+            weak var weakForm: FormElement?
+            weak var weakFieldset: Element?
+            weak var weakInput: Element?
+            do {
+                let doc = try SwiftSoup.parse(html)
+                weakDoc = doc
+                let form = try XCTUnwrap(doc.select("form").first() as? FormElement)
+                weakForm = form
+                weakFieldset = try doc.select("fieldset").first()
+                weakInput = try doc.select("input").first()
+                XCTAssertEqual(form.elements().size(), 2)
+                retainedSpan = try XCTUnwrap(doc.select("span").first())
+            }
+            XCTAssertNil(weakDoc)
+            XCTAssertNil(weakForm)
+            XCTAssertNil(weakFieldset, "Associated <fieldset> must deallocate cleanly with its dying <form>")
+            XCTAssertNil(weakInput, "Associated <input> must deallocate cleanly with its dying <form>")
+            XCTAssertNil(retainedSpan.parentNode)
+            XCTAssertEqual(retainedSpan.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; form</span>")
+            let text = try XCTUnwrap(retainedSpan.childNode(0) as? TextNode)
+            XCTAssertEqual(text.originalHTML(), "hello &amp; form")
+        }
+
+        // 2. Associated controls placed both before and after <form> (including deeply nested
+        // subtrees) must tear down iteratively without stack overflow or leaking controls.
+        do {
+            weak var weakDoc: Document?
+            weak var weakForm: FormElement?
+            weak var weakBeforeControl: Element?
+            weak var weakAfterControl: Element?
+            do {
+                let doc = try SwiftSoup.parse("<section><fieldset id=\"before\"></fieldset><form id=\"f\"></form><fieldset id=\"after\"></fieldset></section>")
+                weakDoc = doc
+                let form = try XCTUnwrap(doc.select("form").first() as? FormElement)
+                let beforeControl = try XCTUnwrap(doc.select("#before").first())
+                let afterControl = try XCTUnwrap(doc.select("#after").first())
+                weakForm = form
+                weakBeforeControl = beforeControl
+                weakAfterControl = afterControl
+
+                var cursor = beforeControl
+                for _ in 0..<2_000 {
+                    cursor = try cursor.appendElement("div")
+                }
+                var afterCursor = afterControl
+                for _ in 0..<2_000 {
+                    afterCursor = try afterCursor.appendElement("div")
+                }
+                form.addElement(beforeControl)
+                form.addElement(afterControl)
+            }
+            XCTAssertNil(weakDoc)
+            XCTAssertNil(weakForm)
+            XCTAssertNil(weakBeforeControl)
+            XCTAssertNil(weakAfterControl)
+        }
+
+        // 3. Externally retained `form.elements()` must not be cleared when the Document and FormElement deinit.
+        do {
+            var retainedElements: Elements!
+            weak var weakDoc: Document?
+            weak var weakForm: FormElement?
+            do {
+                let doc = try SwiftSoup.parse("<form><fieldset><span>keep &amp; me</span></fieldset></form>")
+                weakDoc = doc
+                let form = try XCTUnwrap(doc.select("form").first() as? FormElement)
+                weakForm = form
+                retainedElements = form.elements()
+                XCTAssertEqual(retainedElements.size(), 1)
+            }
+            XCTAssertNil(weakDoc)
+            XCTAssertNil(weakForm)
+            XCTAssertEqual(retainedElements.size(), 1)
+            let fieldset = try XCTUnwrap(retainedElements.first())
+            let span = try XCTUnwrap(fieldset.select("span").first())
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>keep &amp; me</span>")
+        }
+    }
+
     private final class RedirectElement: Element {
         var redirect: Document?
         override func ownerDocument() -> Document? { redirect }
