@@ -171,9 +171,9 @@ final class ReaderDocumentOutputTests: XCTestCase {
     }
 
     func testDeepSerializationPreservesCleanAndMutatedTreesOnSmallStack() {
-        let depth = 3_000
-        let html = "<html><head></head><body>" + String(repeating: "<span>", count: depth)
-            + "original" + String(repeating: "</span>", count: depth) + "</body></html>"
+        let parsedDepth = 500
+        let html = "<html><head></head><body>" + String(repeating: "<span>", count: parsedDepth)
+            + "original" + String(repeating: "</span>", count: parsedDepth) + "</body></html>"
         let done = DispatchSemaphore(value: 0)
         let thread = Thread {
             defer { done.signal() }
@@ -195,8 +195,22 @@ final class ReaderDocumentOutputTests: XCTestCase {
                 for bytes in [sourceReuse, noSourceReuse] {
                     let reparsed = try SwiftSoup.parse(String(decoding: bytes, as: UTF8.self))
                     XCTAssertEqual(try reparsed.body()?.text(), "updated")
-                    XCTAssertEqual(try reparsed.select("span").count, depth)
+                    XCTAssertEqual(try reparsed.select("span").count, parsedDepth)
                 }
+
+                // Programmatic 3,000-deep tree survives serialization on a 512 KB stack.
+                let deepDoc = Document.createShell("")
+                deepDoc.outputSettings().prettyPrint(pretty: false)
+                let spanTag = try Tag.valueOf("span")
+                var cursor = try XCTUnwrap(deepDoc.body())
+                for _ in 0..<3_000 {
+                    let next = Element(spanTag, "")
+                    try cursor.appendChild(next)
+                    cursor = next
+                }
+                try cursor.appendChild(TextNode("deep", ""))
+                let serialized = String(decoding: try deepDoc.outerHtmlUTF8(), as: UTF8.self)
+                XCTAssertTrue(serialized.contains("<span>deep</span>"))
             } catch {
                 XCTFail("Deep serialization failed: \(error)")
             }

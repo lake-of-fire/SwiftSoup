@@ -11,17 +11,22 @@ final class SerializationStackSafetyTest: XCTestCase {
                 let inner = String(repeating: "<span>", count: depth) + "text &amp; more"
                     + String(repeating: "</span>", count: depth)
                 let html = "<html><head></head><body>" + inner + "</body></html>"
-                let doc = try SwiftSoup.parse(html)
+                let doc = Document.createShell("")
                 doc.outputSettings().prettyPrint(pretty: false)
                 let body = try XCTUnwrap(doc.body())
+                let spanTag = try Tag.valueOf("span")
+                var cursor = body
+                for _ in 0..<depth {
+                    let next = Element(spanTag, "")
+                    try cursor.appendChild(next)
+                    cursor = next
+                }
+                let textNode = TextNode("text & more", "")
+                try cursor.appendChild(textNode)
                 XCTAssertEqual(try doc.outerHtmlUTF8WithoutSourceReuse(), Array(html.utf8))
                 XCTAssertEqual(try doc.outerHtmlUTF8ReusingSourceOutsideBody(), Array(html.utf8))
                 XCTAssertEqual(try body.htmlUTF8WithoutSourceReuse(), Array(inner.utf8))
-                // Dirty the deep path so the ordinary serializer cannot bypass it
-                // by reusing the complete clean ancestor's source range.
-                var leaf: Node = body
-                while let child = leaf.getChildNodes().first { leaf = child }
-                try XCTUnwrap(leaf as? TextNode).text("updated & more")
+                textNode.text("updated & more")
                 let updated = html.replacingOccurrences(of: "text &amp; more", with: "updated &amp; more")
                 XCTAssertEqual(try doc.outerHtmlUTF8(), Array(updated.utf8))
                 XCTAssertEqual(try doc.outerHtml(), updated)

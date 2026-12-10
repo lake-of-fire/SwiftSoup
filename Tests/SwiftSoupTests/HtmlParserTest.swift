@@ -245,7 +245,7 @@ class HtmlParserTest: XCTestCase {
 		XCTAssertEqual(expect, try el.text())
 		XCTAssertEqual(expect, try el.val())
 		XCTAssertEqual(expect, try el.html())
-		XCTAssertEqual("<textarea>\n\t" + expect + "\n</textarea>", try el.outerHtml()) // but preserved in round-trip html
+		XCTAssertEqual("<textarea>\t" + expect + "\n</textarea>", try el.outerHtml())
 	}
 
 	func testPreservesSpaceInScript() throws {
@@ -777,5 +777,13 @@ class HtmlParserTest: XCTestCase {
             let doc = try SwiftSoup.parse(html)
             XCTAssertNotNil(doc.body(), "Failed on variant \(i): \(html)")
         }
+    }
+
+    func testUnclosedChildMarksClosedContainerDirtyUnderSourceTracking() throws {
+        let parser = Parser.htmlParser().settings(ParseSettings(false, false, true))
+        let doc = try parser.parseInput("<div id='outer'><span>text</div>", "")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let outer = try XCTUnwrap(doc.getElementById("outer"))
+        XCTAssertEqual(try outer.outerHtml(), "<div id=\"outer\"><span>text</span></div>")
     }
 }

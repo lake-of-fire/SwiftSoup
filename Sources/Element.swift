@@ -315,7 +315,7 @@ open class Element: Node {
     private static let emptyString = "".utf8Array
     @usableFromInline
     internal static let idString = "id".utf8Array
-    private static let rootString = "#root".utf8Array
+    internal static let rootString = "#root".utf8Array
     /// Build per-key attribute value indexes on-demand to accelerate repeated attribute selectors.
     @usableFromInline
     internal static let dynamicAttributeValueIndexMaxKeys: Int = 8
@@ -348,6 +348,8 @@ open class Element: Node {
     internal var normalizedTagNameIndex: [ByteSlice: [Weak<Element>]]? = nil
     @usableFromInline
     internal var isTagQueryIndexDirty: Bool = false
+    @usableFromInline
+    internal var tagQueryIndexIsComplete: Bool = false
     
     /// Lazily-built class → elements index (normalized lowercase UTF‑8 keys).
     /// Rebuilt on class/DOM mutations to avoid stale results.
@@ -892,7 +894,7 @@ open class Element: Node {
     public func appendChild(_ child: Node) throws -> Element {
         // was - Node#addChildren(child). short-circuits an array create and a loop.
         let isBulkBuilding = isInBulkBuild()
-        if isBulkBuilding, child.parentNode == nil {
+        if isBulkBuilding, child._parentNode == nil && child._detachedParentNode == nil {
             // Fast path for parser-owned nodes during bulk build.
             child.setParentNodeBulk(self)
         } else {
@@ -1021,7 +1023,7 @@ open class Element: Node {
     @discardableResult
     @inline(__always)
     public func append(_ html: String) throws -> Element {
-        let nodes: Array<Node> = try Parser.parseFragment(html.utf8Array, self, getBaseUriUTF8())
+        let nodes: Array<Node> = try Parser.parseMutationFragment(html.utf8Array, self, getBaseUriUTF8())
         try addChildren(nodes)
         return self
     }
@@ -1035,7 +1037,7 @@ open class Element: Node {
     @discardableResult
     @inline(__always)
     public func prepend(_ html: String)throws->Element {
-        let nodes: Array<Node> = try Parser.parseFragment(html.utf8Array, self, getBaseUriUTF8())
+        let nodes: Array<Node> = try Parser.parseMutationFragment(html.utf8Array, self, getBaseUriUTF8())
         try addChildren(0, nodes)
         return self
     }
@@ -1097,7 +1099,7 @@ open class Element: Node {
     @inline(__always)
     public func empty() -> Element {
         guard !childNodes.isEmpty else { return self }
-        let oldSourceBuffer = ownerDocumentForInternalLookup()?.sourceBuffer
+        let oldSourceBuffer = physicalOwnerDocument()?.sourceBuffer
         markQueryIndexesDirty()
         // Retained children remain valid independent subtrees, not phantom
         // members of this element with obsolete sibling positions.
@@ -1116,7 +1118,7 @@ open class Element: Node {
     /**
      Wrap the supplied HTML around this element.
      
-     - parameter html: HTML to wrap around this element, e.g. `<div class="head"></div>`. Can be arbitrarily deep.
+     - parameter html: HTML to wrap around this element, e.g. `<div class="head"></div>`. The parsed fragment is subject to the parser's nesting limits.
      - returns: this element, for chaining.
      */
     @discardableResult
@@ -1131,21 +1133,52 @@ open class Element: Node {
     /**
      Get a CSS selector that will uniquely select this element.
      
-     If the element has an ID, returns #id;
+     If the element has a unique ID in its tree, returns #id;
      otherwise returns the parent (if any) CSS selector, followed by `>`,
      followed by a unique selector for the element (tag.class.class:nth-child(n)).
      
      - returns: the CSS Path that can be used to retrieve the element in a selector.
      */
     public func cssSelector() throws -> String {
+        var segments: [String] = []
+        var cachedRoot: Element?
         var current: Element = self
-        var descendantSegments: [String] = []
-        descendantSegments.reserveCapacity(8)
-
         while true {
             let elementId = current.id()
             if !elementId.isEmpty {
-                return "#" + Element.cssEscapeIdentifier(elementId) + descendantSegments.reversed().joined()
+                let root: Element
+                if let cachedRoot {
+                    root = cachedRoot
+                } else {
+                    var top = current
+                    while let parent = top.parent() { top = parent }
+                    cachedRoot = top
+                    root = top
+                }
+                if root.isIdQueryIndexDirty || root.normalizedIdIndex == nil {
+                    root.rebuildQueryIndexesForAllIds()
+                    root.isIdQueryIndexDirty = false
+                }
+                let key = ByteSlice.fromArray(elementId.utf8Array)
+                if let indexedMatches = root.normalizedIdIndex?[key] {
+                    var onlyMatch: Element?
+                    var isUnique = true
+                    for weakMatch in indexedMatches {
+                        guard let match = weakMatch.value else { continue }
+                        if onlyMatch == nil {
+                            onlyMatch = match
+                        } else {
+                            isUnique = false
+                            break
+                        }
+                    }
+                    if isUnique, onlyMatch === current {
+                        let idSelector = "#" + Element.cssEscapeIdentifier(elementId)
+                        if segments.isEmpty { return idSelector }
+                        segments.append(idSelector)
+                        break
+                    }
+                }
             }
 
             // Escape each name while retaining ns|tag syntax for namespaces.
@@ -1155,26 +1188,81 @@ open class Element: Node {
             var selector = nameParts.allSatisfy { !$0.isEmpty }
                 ? nameParts.map(Element.cssEscapeIdentifier).joined(separator: "|")
                 : Element.cssEscapeIdentifier(tagName)
-            let classes = try current.classNames().map(Element.cssEscapeIdentifier).joined(separator: ".")
+            let cl = try current.classNames()
+            let classes: String = cl.map(Element.cssEscapeIdentifier).joined(separator: ".")
             if !classes.isEmpty {
                 selector.append(".")
                 selector.append(classes)
             }
 
-            // Preserve the recursive implementation's virtual parent() call
-            // sequence. Custom Element subclasses can observe these calls.
-            let existenceParent = current.parent()
-            if existenceParent == nil || ((current.parent() as? Document) != nil) {
-                return selector + descendantSegments.reversed().joined()
+            let container = current.parent()
+            guard let parent = container, !(parent is Document) else {
+                let scope = container ?? current
+                if try scope.select(selector).count > 1 {
+                    // A detached or XML root may have the same tag as a descendant.
+                    if scope === current {
+                        if segments.isEmpty { return ":root" }
+                        segments.append(":root")
+                        break
+                    }
+                    // XML fragments can have more than one top-level element.
+                    let index = try current.elementSiblingIndex()
+                    let rootSelector = index == 0 ? ":root" : ":root ~ *:eq(\(index))"
+                    if segments.isEmpty { return rootSelector }
+                    segments.append(rootSelector)
+                    break
+                }
+                if segments.isEmpty { return selector }
+                segments.append(selector)
+                break
             }
 
-            selector.insert(contentsOf: " > ", at: selector.startIndex)
-            if try current.parent()!.select(selector).array().count > 1 {
+            selector = " > " + selector
+            if try hasDuplicateDirectChildMatch(parent: parent, current: current, tagName: tagName, classes: cl, fallbackSelector: selector) {
                 selector.append(":nth-child(\(try current.elementSiblingIndex() + 1))")
             }
-            descendantSegments.append(selector)
-            current = current.parent()!
+            segments.append(selector)
+            current = parent
         }
+        return segments.reversed().joined()
+    }
+
+    private func hasDuplicateDirectChildMatch(
+        parent: Element,
+        current: Element,
+        tagName: String,
+        classes: OrderedSet<String>,
+        fallbackSelector: String
+    ) throws -> Bool {
+        let parentType = type(of: parent)
+        guard parentType == Element.self || parentType == FormElement.self || parentType == Document.self else {
+            return try parent.select(fallbackSelector).count > 1
+        }
+        guard !tagName.utf8.contains(0) else {
+            return try parent.select(fallbackSelector).count > 1
+        }
+        for cls in classes where cls.isEmpty || cls.utf8.contains(0) {
+            return try parent.select(fallbackSelector).count > 1
+        }
+        let targetTagNormal = current.tagNameNormalUTF8()
+        for child in parent.childNodes {
+            guard let sibling = child as? Element, sibling !== current else { continue }
+            guard sibling.tagNameNormalUTF8() == targetTagNormal else { continue }
+            if classes.isEmpty {
+                return true
+            }
+            var allMatched = true
+            for cls in classes {
+                if !sibling.hasClass(cls) {
+                    allMatched = false
+                    break
+                }
+            }
+            if allMatched {
+                return true
+            }
+        }
+        return false
     }
 
     private static func cssEscapeIdentifier(_ identifier: String) -> String {
@@ -1520,6 +1608,84 @@ open class Element: Node {
         let normalizedSlice = ByteSlice.fromArray(normalizedClassName)
         let results = normalizedClassNameIndex?[normalizedSlice]?.compactMap { $0.value } ?? []
         return Elements(results)
+    }
+
+    /// Selects the smallest non-empty indexed bucket across `normalizedClasses`.
+    /// Returns `(Elements(), -1)` immediately if any class has zero matches, so
+    /// compound class selectors like `.common.rare` avoid scanning the large bucket.
+    @usableFromInline
+    internal func smallestClassBucketNormalizedBytes(_ normalizedClasses: [[UInt8]]) -> (Elements, Int) {
+        if normalizedClasses.isEmpty {
+            return (Elements(), -1)
+        }
+        for name in normalizedClasses where name.isEmpty {
+            return (Elements(), -1)
+        }
+        if isClassQueryIndexDirty || normalizedClassNameIndex == nil {
+            rebuildQueryIndexesForAllClasses()
+            isClassQueryIndexDirty = false
+        }
+        guard let index = normalizedClassNameIndex else {
+            return (Elements(), -1)
+        }
+        var bestIdx = -1
+        var bestCount = Int.max
+        var bestRefs: [Weak<Element>]? = nil
+        for (idx, name) in normalizedClasses.enumerated() {
+            guard let refs = index[ByteSlice.fromArray(name)], !refs.isEmpty else {
+                return (Elements(), -1)
+            }
+            if refs.count < bestCount {
+                bestCount = refs.count
+                bestIdx = idx
+                bestRefs = refs
+                if bestCount == 1 {
+                    break
+                }
+            }
+        }
+        guard bestIdx >= 0, let refs = bestRefs else {
+            return (Elements(), -1)
+        }
+        return (Elements(refs.compactMap { $0.value }), bestIdx)
+    }
+
+    /// Checks whether this element has all normalized (ASCII-lowercased) class
+    /// names by tokenizing the element's `class` attribute once into a set.
+    @usableFromInline
+    internal func hasAllNormalizedClasses(_ normalizedClasses: [[UInt8]], skipping skipIndex: Int) -> Bool {
+        guard let attributes else { return false }
+        let classSlice: ByteSlice
+        do {
+            classSlice = try attributes.getIgnoreCaseSlice(key: Element.classString)
+        } catch {
+            return false
+        }
+        guard !classSlice.isEmpty else { return false }
+        var tokenSet = Set<ByteSlice>()
+        var idx = 0
+        let count = classSlice.count
+        while idx < count {
+            while idx < count && StringUtil.isAsciiWhitespaceByte(classSlice[idx]) {
+                idx &+= 1
+            }
+            let start = idx
+            while idx < count && !StringUtil.isAsciiWhitespaceByte(classSlice[idx]) {
+                idx &+= 1
+            }
+            if idx > start {
+                let slice = classSlice[start..<idx]
+                let normalized = Attributes.containsAsciiUppercase(slice) ? slice.lowercased() : slice
+                tokenSet.insert(normalized)
+            }
+        }
+        for (i, className) in normalizedClasses.enumerated() {
+            if i == skipIndex { continue }
+            if !tokenSet.contains(ByteSlice.fromArray(className)) {
+                return false
+            }
+        }
+        return true
     }
     
     /**
@@ -2147,9 +2313,20 @@ open class Element: Node {
     }
     
     private func ownText(_ accum: StringBuilder) {
+        let preserve = Element.preserveWhitespace(self)
         for child: Node in childNodes {
             if let textNode = (child as? TextNode) {
-                Element.appendNormalisedText(accum, textNode)
+                let text = textNode.wholeTextSlice()
+                let shouldPreserve = textNode.parentNode === self ? preserve : Element.preserveWhitespace(textNode.parentNode)
+                if shouldPreserve {
+                    accum.append(text)
+                } else {
+                    StringUtil.appendNormalisedWhitespace(
+                        accum,
+                        string: text,
+                        stripLeading: accum.isEmpty || TextNode.lastCharIsWhitespace(accum)
+                    )
+                }
             } else if let child =  (child as? Element) {
                 Element.appendWhitespaceIfBr(child, accum)
             }
@@ -2220,47 +2397,6 @@ open class Element: Node {
         return Element.containsTextASCII(needleLower, in: ownTextUTF8())
     }
 
-    private struct AsciiKMPMatcher {
-        let needle: [UInt8]
-        let lps: [Int]
-        var j: Int = 0
-
-        init(_ needle: [UInt8]) {
-            self.needle = needle
-            var lps = [Int](repeating: 0, count: needle.count)
-            var length = 0
-            var i = 1
-            while i < needle.count {
-                if needle[i] == needle[length] {
-                    length += 1
-                    lps[i] = length
-                    i += 1
-                } else if length != 0 {
-                    length = lps[length - 1]
-                } else {
-                    lps[i] = 0
-                    i += 1
-                }
-            }
-            self.lps = lps
-        }
-
-        @inline(__always)
-        mutating func feed(_ byte: UInt8) -> Bool {
-            let c = Attributes.asciiLowercase(byte)
-            while j > 0 && c != needle[j] {
-                j = lps[j - 1]
-            }
-            if c == needle[j] {
-                j += 1
-                if j == needle.count {
-                    return true
-                }
-            }
-            return false
-        }
-    }
-
     private static func containsTextASCII(_ needleLower: [UInt8], in text: [UInt8]) -> Bool {
         guard !needleLower.isEmpty else { return false }
         // Reuse the public getters' normalization instead of maintaining a
@@ -2268,17 +2404,7 @@ open class Element: Node {
         // Byte matching is equivalent to String.contains only for ASCII text:
         // Unicode lowercasing and grapheme boundaries can change the answer.
         if StringUtil.isAscii(text) {
-            guard needleLower.count <= text.count else { return false }
-            // Keep the bounded short-needle loop cheap, but retain the old
-            // streaming matcher's linear worst case for long/repeated prefixes.
-            if needleLower.count <= 16 {
-                return StringUtil.containsLowercaseAscii(text, needleLower)
-            }
-            var matcher = AsciiKMPMatcher(needleLower)
-            for byte in text {
-                if matcher.feed(byte) { return true }
-            }
-            return false
+            return StringUtil.containsLowercaseAscii(text, needleLower)
         }
         return String(decoding: text, as: UTF8.self).lowercased()
             .contains(String(decoding: needleLower, as: UTF8.self))
@@ -2320,25 +2446,27 @@ open class Element: Node {
      - returns: true if element has non-blank text content.
      */
     public func hasText() -> Bool {
-        // Preserve the recursive implementation's depth-first child order without
-        // consuming one call frame per element on deeply nested documents.
-        var pending: [Node] = []
-        pending.reserveCapacity(childNodes.count)
-        for child in childNodes.reversed() {
-            pending.append(child)
-        }
-        while let node = pending.popLast() {
-            if let textNode = node as? TextNode {
-                if !textNode.isBlank() {
-                    return true
-                }
-            } else if let element = node as? Element {
-                for child in element.childNodes.reversed() {
-                    pending.append(child)
+        var pending: [ArraySlice<Node>]? = nil
+        var slice = childNodes[...]
+        while true {
+            while let current = slice.first {
+                slice.removeFirst()
+                if let textNode = current as? TextNode {
+                    if !textNode.isBlank() {
+                        return true
+                    }
+                } else if let el = current as? Element, !el.childNodes.isEmpty {
+                    if !slice.isEmpty {
+                        if pending == nil { pending = [slice] } else { pending!.append(slice) }
+                    }
+                    slice = el.childNodes[...]
                 }
             }
+            guard let next = pending?.popLast() else {
+                return false
+            }
+            slice = next
         }
-        return false
     }
     
     /**
@@ -2365,6 +2493,46 @@ open class Element: Node {
             }
         }
         return accum.toString()
+    }
+
+    /// Case-insensitive ASCII search across `data()` contents without allocating
+    /// a concatenated `String`. Returns `nil` if any data/comment node contains
+    /// non-ASCII bytes so callers fall back to Unicode-aware `String` matching.
+    internal func containsDataASCII(_ needleLower: [UInt8]) -> Bool? {
+        guard !needleLower.isEmpty else { return false }
+        var pieces: [ByteSlice] = []
+        var pending = Array(childNodes.reversed())
+        while let node = pending.popLast() {
+            if let data = node as? DataNode {
+                let slice: ByteSlice = type(of: data) == DataNode.self
+                    ? data.wholeDataSlice()
+                    : ByteSlice.fromArray(data.getWholeDataUTF8())
+                if !slice.isEmpty {
+                    guard StringUtil.isAscii(slice) else { return nil }
+                    pieces.append(slice)
+                }
+            } else if let comment = node as? Comment {
+                let slice = ByteSlice.fromArray(comment.getDataUTF8())
+                if !slice.isEmpty {
+                    guard StringUtil.isAscii(slice) else { return nil }
+                    pieces.append(slice)
+                }
+            } else if let element = node as? Element {
+                pending.append(contentsOf: element.childNodes.reversed())
+            }
+        }
+        guard !pieces.isEmpty else { return false }
+        for piece in pieces {
+            if StringUtil.containsLowercaseAscii(piece, needleLower) {
+                return true
+            }
+        }
+        guard pieces.count > 1 else { return false }
+        let accum = StringBuilder()
+        for piece in pieces {
+            accum.append(piece)
+        }
+        return StringUtil.containsLowercaseAscii(ByteSlice.fromArray(Array(accum.buffer)), needleLower)
     }
     
     /**
@@ -2497,14 +2665,8 @@ open class Element: Node {
         try attributes?.put(Element.classString, StringUtil.join(classNames, sep: " ").utf8Array)
         return self
     }
-    
-    // Class tokens are code-unit identities. Swift String equality treats
-    // canonically equivalent Unicode spellings as equal, so mutating through
-    // OrderedSet<String> can silently collapse two distinct author classes.
-    // Keep public classNames() compatibility, but preserve exact existing bytes
-    // for DOM-style add/remove/toggle operations.
-    @discardableResult
-    private func setClassNamesUTF8(_ classNames: OrderedSet<[UInt8]>) throws -> Element {
+
+    private func setClassNamesUTF8(_ classNames: OrderedSet<[UInt8]>) throws {
         _ = ensureAttributes()
         var joined = [UInt8]()
         if !classNames.isEmpty {
@@ -2521,9 +2683,8 @@ open class Element: Node {
             joined.append(contentsOf: className)
         }
         try attributes?.put(Element.classString, joined)
-        return self
     }
-
+    
     /**
      Tests if this element has a class. Case insensitive.
      - parameter className: name of class to check for
@@ -2757,8 +2918,8 @@ open class Element: Node {
     public func html() throws -> String {
         let accum = StringBuilder.acquire(estimatedOuterHtmlCapacity())
         defer { StringBuilder.release(accum) }
-        try html2(accum)
         let out = getOutputSettings()
+        try html2(accum, out)
         if out.prettyPrint() {
             return String(decoding: accum.buffer.trim(), as: UTF8.self)
         }
@@ -2774,8 +2935,9 @@ open class Element: Node {
     public func htmlUTF8() throws -> [UInt8] {
         let accum = StringBuilder.acquire(estimatedOuterHtmlCapacity())
         defer { StringBuilder.release(accum) }
-        try html2(accum)
-        return Array(getOutputSettings().prettyPrint() ? accum.buffer.trim() : accum.buffer)
+        let out = getOutputSettings()
+        try html2(accum, out)
+        return Array(out.prettyPrint() ? accum.buffer.trim() : accum.buffer)
     }
 
     // MARK: - Advanced serialization performance tuning
@@ -2797,22 +2959,23 @@ open class Element: Node {
     }
     
     @inline(__always)
-    private func html2(_ accum: StringBuilder) throws {
+    private func html2(_ accum: StringBuilder, _ out: OutputSettings) throws {
         for node in childNodes {
-            try node.outerHtml(accum)
+            try node.outerHtmlFast(accum, 0, out, allowRawSource: true)
         }
     }
     
     @inline(__always)
     open override func html(_ appendable: StringBuilder) throws -> StringBuilder {
+        let out = getOutputSettings()
         for node in childNodes {
-            try node.outerHtml(appendable)
+            try node.outerHtmlFast(appendable, 0, out, allowRawSource: true)
         }
         return appendable
     }
     
     /**
-     * Set this element's inner HTML. Clears the existing HTML first.
+     * Set this element's inner HTML. The fragment is parsed before existing children are replaced.
      * - parameter html: HTML to parse and set into this element
      * - returns: this element
      * - seealso: ``append(_:)``
@@ -2820,8 +2983,9 @@ open class Element: Node {
     @discardableResult
     @inline(__always)
     public func html(_ html: String) throws -> Element {
+        let nodes = try Parser.parseMutationFragment(html.utf8Array, self, getBaseUriUTF8())
         empty()
-        try append(html)
+        try addChildren(nodes)
         return self
     }
     
@@ -2900,11 +3064,15 @@ internal extension Element {
         while let node = current {
             if let el = node as? Element {
                 el.isTagQueryIndexDirty = true
+                el.tagQueryIndexIsComplete = false
                 el.isClassQueryIndexDirty = true
                 el.isIdQueryIndexDirty = true
                 el.isAttributeQueryIndexDirty = true
                 el.isAttributeValueQueryIndexDirty = true
                 el.invalidateSelectorResultCache()
+                if let document = el as? Document {
+                    document.invalidateShellElementCache()
+                }
             }
             current = node.parentNode
         }
@@ -2918,7 +3086,11 @@ internal extension Element {
         while let node = current {
             if let el = node as? Element {
                 el.isTagQueryIndexDirty = true
+                el.tagQueryIndexIsComplete = false
                 el.invalidateSelectorResultCache()
+                if let document = el as? Document {
+                    document.invalidateShellElementCache()
+                }
             }
             current = node.parentNode
         }
@@ -3074,12 +3246,15 @@ internal extension Element {
     @usableFromInline
     @inline(__always)
     func invalidateSelectorResultCache() {
-        if selectorResultCache != nil {
-            selectorResultCache?.clear()
+        if let cache = selectorResultCache {
+            // Releasing snapshots can run node deinitializers that mutate this
+            // tree again. Publish invalidation before releasing those nodes so
+            // a nested mutation cannot clear the same storage reentrantly.
             selectorResultCache = nil
             selectorResultCacheRoot = nil
             selectorCacheBypassRemaining = 0
             selectorQueryStats = nil
+            cache.clear()
         }
     }
 
@@ -3243,7 +3418,38 @@ internal extension Element {
                 }
             }
         }
-        isAttributeValueQueryIndexDirty = true
+        if !isAttributeValueQueryIndexDirty, normalizedAttributeValueIndex != nil {
+            // Incrementally index only the newly admitted key instead of discarding
+            // and rebuilding all hot and dynamic attribute value maps.
+            populateDynamicAttributeValueIndex(for: key)
+        } else {
+            isAttributeValueQueryIndexDirty = true
+        }
+    }
+
+    private func populateDynamicAttributeValueIndex(for key: ByteSlice) {
+        let keyBytes = key.toArray()
+        var valueMap: [ByteSlice: [Weak<Element>]] = [:]
+        if !isAttributeQueryIndexDirty, let attrIndex = normalizedAttributeNameIndex {
+            if let candidates = attrIndex[key] {
+                for weakEl in candidates {
+                    guard let element = weakEl.value, let attrs = element.attributes else { continue }
+                    if let rawValue = try? attrs.getIgnoreCaseSlice(key: keyBytes) {
+                        let normalizedValue = rawValue.trim().lowercased()
+                        valueMap[normalizedValue, default: []].append(Weak(element))
+                    }
+                }
+            }
+        } else {
+            traverseElementsDepthFirst { element in
+                guard let attrs = element.attributes, attrs.hasKeyIgnoreCase(key: keyBytes) else { return }
+                if let rawValue = try? attrs.getIgnoreCaseSlice(key: keyBytes) {
+                    let normalizedValue = rawValue.trim().lowercased()
+                    valueMap[normalizedValue, default: []].append(Weak(element))
+                }
+            }
+        }
+        normalizedAttributeValueIndex?[key] = valueMap
     }
 
     @inline(__always)
@@ -3329,6 +3535,7 @@ internal extension Element {
         if needsTags {
             normalizedTagNameIndex = tagIndex
             isTagQueryIndexDirty = false
+            tagQueryIndexIsComplete = true
         }
         if needsClasses {
             normalizedClassNameIndex = classIndex
@@ -3383,6 +3590,7 @@ internal extension Element {
         
         normalizedTagNameIndex = newIndex
         isTagQueryIndexDirty = false
+        tagQueryIndexIsComplete = true
     }
 
     @usableFromInline
@@ -3391,12 +3599,20 @@ internal extension Element {
         if isTagQueryIndexDirty {
             normalizedTagNameIndex = nil
             isTagQueryIndexDirty = false
-        }
-        if normalizedTagNameIndex == nil {
-            normalizedTagNameIndex = [:]
+            tagQueryIndexIsComplete = false
         }
         if let existing = normalizedTagNameIndex?[key] {
             return existing
+        }
+        if tagQueryIndexIsComplete {
+            return []
+        }
+        if (normalizedTagNameIndex?.count ?? 0) >= 3 {
+            rebuildQueryIndexesForAllTags()
+            return normalizedTagNameIndex?[key] ?? []
+        }
+        if normalizedTagNameIndex == nil {
+            normalizedTagNameIndex = [:]
         }
         var matches: [Weak<Element>] = []
         let childNodeCount = childNodeSize()
@@ -3560,7 +3776,7 @@ internal extension Element {
         let dynamicKeys = dynamicAttributeValueIndexKeySet
         newIndex.reserveCapacity(Element.hotAttributeIndexKeys.count + (dynamicKeys?.count ?? 0))
         traverseElementsDepthFirst { element in
-            if let attrs = element.getAttributes() {
+            if let attrs = element.attributes {
                 attrs.forEachEffectiveAttribute { attr, key in
                     guard Element.isHotAttributeKey(key) || (dynamicKeys?.contains(key) ?? false) else { return }
                     let value = attr.lowerTrimmedValueSlice()
@@ -3576,6 +3792,7 @@ internal extension Element {
     @inlinable
     func rebuildQueryIndexesForThisNodeOnly() {
         normalizedTagNameIndex = nil
+        tagQueryIndexIsComplete = false
         normalizedClassNameIndex = nil
         normalizedIdIndex = nil
         normalizedAttributeNameIndex = nil

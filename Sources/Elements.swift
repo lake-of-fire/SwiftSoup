@@ -353,10 +353,7 @@ open class Elements: NSCopying {
 	*/
 	@discardableResult
 	open func before(_ html: String)throws->Elements {
-		for element: Element in this {
-			try element.before(html)
-		}
-		return self
+		return try insertSiblingHtml(html, before: true)
 	}
 
 	/**
@@ -367,8 +364,34 @@ open class Elements: NSCopying {
 	*/
 	@discardableResult
 	open func after(_ html: String)throws->Elements {
-		for element: Element in this {
-			try element.after(html)
+		return try insertSiblingHtml(html, before: false)
+	}
+
+	private func insertSiblingHtml(_ html: String, before: Bool) throws -> Elements {
+		guard RemovalPreflight.hasNativeStorage(this), this.count > 1 else {
+			for element: Element in this {
+				if before { try element.before(html) } else { try element.after(html) }
+			}
+			return self
+		}
+		let elements = this
+		if before { try elements[0].before(html) } else { try elements[0].after(html) }
+		let remaining = elements.dropFirst()
+		guard remaining.count > 1,
+		      remaining.allSatisfy({ $0.parentNode != nil }),
+		      let groups = RemovalPreflight.groups(for: remaining) else {
+			for element in remaining {
+				if before { try element.before(html) } else { try element.after(html) }
+			}
+			return self
+		}
+		for group in groups {
+			if group.range.count == 1 {
+				let element = elements[group.range.lowerBound]
+				if before { try element.before(html) } else { try element.after(html) }
+			} else {
+				try group.parent.insertSiblingHtmlBatch(elements[group.range], html: html, before: before)
+			}
 		}
 		return self
 	}
@@ -391,7 +414,7 @@ open class Elements: NSCopying {
 	 <p><i><b>This</b></i> is <i><b>SwiftSoup</b></i></p>
 	 ```
 	 
-	 - parameter html: HTML to wrap around each element, e.g. `<div class="head"></div>`. Can be arbitrarily deep.
+	 - parameter html: HTML to wrap around each element, e.g. `<div class="head"></div>`. Each parsed fragment is subject to the parser's nesting limits.
 	 - returns: this (for chaining)
 	 - seealso: ``Element/wrap(_:)``
 	*/
@@ -430,8 +453,38 @@ open class Elements: NSCopying {
 	*/
 	@discardableResult
 	open func unwrap()throws->Elements {
-		for element: Element in this {
-			try element.unwrap()
+		guard RemovalPreflight.hasNativeStorage(this), this.count > 1 else {
+			for element: Element in this {
+				try element.unwrap()
+			}
+			return self
+		}
+		let elements = this
+		try elements[0].unwrap()
+		var index = 1
+		let total = elements.count
+		while index < total {
+			guard let parent = elements[index].parentNode else {
+				try elements[index].unwrap()
+				index += 1
+				continue
+			}
+			var end = index + 1
+			while end < total && elements[end].parentNode === parent {
+				end += 1
+			}
+			let run = elements[index..<end]
+			if run.count > 1,
+			   let groups = RemovalPreflight.groups(for: run),
+			   groups.count == 1,
+			   groups[0].parent === parent {
+				try parent.unwrapChildren(run)
+			} else {
+				for element in run {
+					try element.unwrap()
+				}
+			}
+			index = end
 		}
 		return self
 	}
@@ -490,8 +543,32 @@ open class Elements: NSCopying {
 	*/
 	@discardableResult
 	open func remove()throws->Elements {
-		for element in this {
-			try element.remove()
+		// Check storage before even reading count: a bridged NSArray can run
+		// caller code from count as well as from its element accessors.
+		guard RemovalPreflight.hasNativeStorage(this), this.count > 1 else {
+			for element in this { try element.remove() }
+			return self
+		}
+
+		// Match the original for-in loop's snapshot even if the first removal
+		// invokes caller code that changes this Elements collection.
+		let elements = this
+		try elements[0].remove()
+		let remaining = elements.dropFirst()
+
+		// The first ordinary removal clears the common ancestor caches, running
+		// any snapshot/key deinitializers at their original point. Batching the
+		// remaining siblings is safe only if their removal paths are callback-free.
+		guard remaining.count > 1, let groups = RemovalPreflight.groups(for: remaining) else {
+			for element in remaining { try element.remove() }
+			return self
+		}
+		for group in groups {
+			if group.range.count == 1 {
+				try elements[group.range.lowerBound].remove()
+			} else {
+				try group.parent.removeChildren(elements[group.range])
+			}
 		}
 		return self
 	}
@@ -573,12 +650,7 @@ open class Elements: NSCopying {
 	*/
 	open func iS(_ query: String)throws->Bool {
 		let eval: Evaluator = try QueryParser.parse(query)
-		for  e: Element in this {
-			if (try e.iS(eval)) {
-				return true
-			}
-		}
-		return false
+		return try iS(eval)
 	}
 	
 	/**
@@ -588,12 +660,73 @@ open class Elements: NSCopying {
 	 - returns: true if at least one element in the list matches the query.
 	*/
 	open func iS(_ eval: Evaluator)throws->Bool {
-		for  e: Element in this {
-			if (try e.iS(eval)) {
+		guard !this.isEmpty else { return false }
+		var rootCache: [ObjectIdentifier: Element] = [:]
+		var contextsByRoot: [ObjectIdentifier: SelectorEvalContext] = [:]
+		for e: Element in this {
+			if !SelectorEvalContext.isBuiltInElement(e) {
+				if try e.iS(eval) {
+					return true
+				}
+				continue
+			}
+			let root = Self.cachedRootElement(for: e, cache: &rootCache)
+			let rootId = ObjectIdentifier(root)
+			let context: SelectorEvalContext
+			if let existing = contextsByRoot[rootId] {
+				context = existing
+			} else {
+				let created = SelectorEvalContext(queryRoot: root)
+				contextsByRoot[rootId] = created
+				context = created
+			}
+			if try eval.matches(root, e, context) {
 				return true
 			}
 		}
 		return false
+	}
+
+	private static func cachedRootElement(for element: Element, cache: inout [ObjectIdentifier: Element]) -> Element {
+		let startId = ObjectIdentifier(element)
+		if let cached = cache[startId] {
+			return cached
+		}
+		if element is Document {
+			cache[startId] = element
+			return element
+		}
+		var path: [ObjectIdentifier] = [startId]
+		var current: Element = element
+		var foundRoot: Element?
+		while let parentNode = current.parentNode {
+			guard let parent = parentNode as? Element,
+			      SelectorEvalContext.isBuiltInElement(parent) else {
+				if let doc = element.ownerDocument() {
+					return doc
+				}
+				var top = current
+				while let p = top.parent() { top = p }
+				return top
+			}
+			let pid = ObjectIdentifier(parent)
+			if let cached = cache[pid] {
+				foundRoot = cached
+				break
+			}
+			if parent is Document {
+				foundRoot = parent
+				path.append(pid)
+				break
+			}
+			path.append(pid)
+			current = parent
+		}
+		let resolved = foundRoot ?? current
+		for id in path {
+			cache[id] = resolved
+		}
+		return resolved
 	}
 	
 	/**
@@ -604,7 +737,22 @@ open class Elements: NSCopying {
 	open func parents() -> Elements {
 		let combo: OrderedSet<Element> = OrderedSet<Element>()
 		for e: Element in this {
-			combo.append(contentsOf: e.parents().array())
+			if RemovalPreflight.hasBuiltInRemoval(e) {
+				var current = e.parentNode as? Element
+				while let parent = current, parent.tagNameUTF8() != Element.rootString {
+					if combo.contains(parent) {
+						break
+					}
+					combo.append(parent)
+					if !RemovalPreflight.hasBuiltInRemoval(parent) {
+						combo.append(contentsOf: parent.parents().array())
+						break
+					}
+					current = parent.parentNode as? Element
+				}
+			} else {
+				combo.append(contentsOf: e.parents().array())
+			}
 		}
 		return Elements(combo)
 	}
@@ -695,6 +843,88 @@ open class Elements: NSCopying {
 	open func array() -> Array<Element> {
 		return this
 	}
+}
+
+
+// MARK: - Removal preflight
+
+/// Finds consecutive sibling groups whose removals cannot invoke caller code.
+/// Inspection must not clear caches: releasing a snapshot or a retained query
+/// string can run a deinitializer that changes later elements in the selection.
+private enum RemovalPreflight {
+    struct Group {
+        let parent: Node
+        let range: Range<Int>
+    }
+
+    #if canImport(ObjectiveC)
+    // Derive the native bridge class without naming private Foundation classes.
+    // The separate call keeps array-literal bridging optimizations out of this check.
+    private static let nativeArrayBridgeType = arrayBridgeType([Element(Tag("i"), "")])
+
+    @inline(never)
+    private static func arrayBridgeType(_ elements: [Element]) -> ObjectIdentifier {
+        return ObjectIdentifier(type(of: elements as NSArray))
+    }
+    #endif
+
+    static func hasNativeStorage(_ elements: [Element]) -> Bool {
+        #if canImport(ObjectiveC)
+        return arrayBridgeType(elements) == nativeArrayBridgeType
+        #else
+        return true
+        #endif
+    }
+
+    // Rejected plans must release every parent before sequential removal can
+    // invoke caller code. Keep those temporary owners inside this separate call.
+    @inline(never)
+    static func groups(for elements: ArraySlice<Element>) -> [Group]? {
+        guard elements.allSatisfy({ element in
+            guard hasBuiltInRemoval(element) else { return false }
+            guard let parent = element.parentNode else { return true }
+            // setParentNode() can establish only a weak backlink. Require the
+            // owning edge before using siblingIndex to compact the parent.
+            return element.selectorResultCache == nil
+                && parent.childNodes.indices.contains(element.siblingIndex)
+                && parent.childNodes[element.siblingIndex] === element
+        }) else { return nil }
+
+        // Keep consecutive siblings in selection order. An intervening ancestor
+        // removal changes the text-mutation root and must stay between groups.
+        var groups: [Group] = []
+        var start = elements.startIndex
+        while start < elements.endIndex {
+            guard let parent = elements[start].parentNode else {
+                start += 1
+                continue
+            }
+            var end = start + 1
+            while end < elements.endIndex, elements[end].parentNode === parent { end += 1 }
+            groups.append(Group(parent: parent, range: start..<end))
+            start = end
+        }
+
+        // Source invalidation calls open ownerDocument() on parents/ancestors.
+        // Check every group before mutating any of them, and visit shared
+        // ancestors only once so wide selections keep linear inspection work.
+        var checkedAncestors = Set<ObjectIdentifier>()
+        for group in groups {
+            var ancestor: Node? = group.parent
+            while let node = ancestor {
+                guard checkedAncestors.insert(ObjectIdentifier(node)).inserted else { break }
+                guard hasBuiltInRemoval(node), let element = node as? Element,
+                      element.selectorResultCache == nil else { return nil }
+                ancestor = node.parentNode
+            }
+        }
+        return groups
+    }
+
+    static func hasBuiltInRemoval(_ node: Node) -> Bool {
+        let concreteType = type(of: node)
+        return concreteType == Element.self || concreteType == FormElement.self || concreteType == Document.self
+    }
 }
 
 

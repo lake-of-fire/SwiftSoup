@@ -21,7 +21,7 @@ public class QueryParser {
     nonisolated(unsafe)
     private static var cacheInstance: (any QueryParserCache)? = DefaultCache()
     
-    private static let maxRecursiveSelectorDepth = 64
+    private static let maxRecursiveSelectorDepth = 80
 
     private var tq: TokenQueue
     private var query: String
@@ -84,10 +84,11 @@ public class QueryParser {
             maximum = max(maximum, depth)
             if maximum > limit { return maximum }
             if let structural = current as? StructuralEvaluator {
-                pending.append((structural.evaluator, depth + 1))
+                let incrementsNesting = (structural is StructuralEvaluator.Not) || (structural is StructuralEvaluator.Has)
+                pending.append((structural.evaluator, incrementsNesting ? depth + 1 : depth))
             } else if let combining = current as? CombiningEvaluator {
                 for child in combining.evaluators {
-                    pending.append((child, depth + 1))
+                    pending.append((child, depth))
                 }
             }
         }
@@ -398,10 +399,16 @@ public class QueryParser {
             let query = TokenQueue.trimCssQuery(branch)
             try Validate.notEmpty(string: query, msg: ":has selector-list branch must not be empty")
             let leadingByte = query.utf8.first
-            let followsSiblings = leadingByte == 0x2B || leadingByte == 0x7E // + or ~
-            return StructuralEvaluator.Has(try parseSubquery(query), followingSiblings: followsSiblings)
+            let followsImmediateSibling = leadingByte == 0x2B // +
+            let followsSiblings = followsImmediateSibling || leadingByte == 0x7E // + or ~
+            return StructuralEvaluator.Has(
+                try parseSubquery(query),
+                followingSiblings: followsSiblings,
+                immediateSiblingOnly: followsImmediateSibling
+            )
         }
-        evals.append(branches.count == 1 ? branches[0] : CombiningEvaluator.Or(branches))
+        // A bare Or would be taken for a selector group (`a, b`) by a following combinator.
+        evals.append(branches.count == 1 ? branches[0] : CombiningEvaluator.And(CombiningEvaluator.Or(branches)))
     }
 
     // pseudo selector :contains(text), containsOwn(text)

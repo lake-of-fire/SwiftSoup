@@ -109,6 +109,8 @@ public final class Entities: Sendable {
         }
     }
 
+    internal static let maxLegacyNameLength = EscapeMode.base.entitiesByName.map { $0.name.count }.max() ?? 0
+
     private static let packedNamedEntityLookup: [UInt64: PackedNamedEntityEntry] = {
         var baseKeys = Set<UInt64>()
         baseKeys.reserveCapacity(EscapeMode.base.entitiesByName.count)
@@ -524,10 +526,11 @@ public final class Entities: Sendable {
         _ base: UnsafePointer<UInt8>,
         _ count: Int,
         _ escapeMode: EscapeMode,
-        _ inAttribute: Bool
+        _ inAttribute: Bool,
+        _ escapeLt: Bool
     ) {
         let table = inAttribute
-            ? (escapeMode == .xhtml ? escapeTableAttrXhtml : escapeTableAttrHtml)
+            ? (escapeLt ? escapeTableAttrXhtml : escapeTableAttrHtml)
             : escapeTableHtml
         var i = 0
         while i < count {
@@ -600,6 +603,7 @@ public final class Entities: Sendable {
         _ stripLeadingWhite: Bool
     ) {
         let escapeMode = out.escapeMode()
+        let escapeLt = out.escapesLtInAttributes
         let encoder = out.encoder()
         let encoderIsAscii = encoder == .ascii
         let encoderKnownToBeAbleToEncode = encoder == .utf8 || encoder == .utf16 || encoder == .unicode
@@ -608,7 +612,7 @@ public final class Entities: Sendable {
             let b = string[0]
             if !(encoderIsAscii && b >= asciiUpperLimitByte) &&
                 b != TokeniserStateVars.ampersandByte &&
-                !(b == TokeniserStateVars.lessThanByte && (!inAttribute || escapeMode == .xhtml)) &&
+                !(b == TokeniserStateVars.lessThanByte && (!inAttribute || escapeLt)) &&
                 !(b == TokeniserStateVars.greaterThanByte && !inAttribute) &&
                 !(b == TokeniserStateVars.quoteByte && inAttribute) {
                 accum.append(b)
@@ -635,7 +639,7 @@ public final class Entities: Sendable {
                 }
                 if containsNonBreakingSpace(buf) { return true }
                 if inAttribute {
-                    if escapeMode == .xhtml,
+                    if escapeLt,
                        memchr(base, Int32(TokeniserStateVars.lessThanByte), len) != nil {
                         return true
                     }
@@ -669,7 +673,7 @@ public final class Entities: Sendable {
                 }
                 if containsNonBreakingSpace(buf) { return true }
                 if inAttribute {
-                    if escapeMode == .xhtml,
+                    if escapeLt,
                        memchr(base, Int32(TokeniserStateVars.lessThanByte), len) != nil {
                         return true
                     }
@@ -732,7 +736,7 @@ public final class Entities: Sendable {
            count > 0 {
             string.withUnsafeBufferPointer { buf in
                 guard let base = buf.baseAddress else { return }
-                escapeFastAscii(accum, base, count, escapeMode, inAttribute)
+                escapeFastAscii(accum, base, count, escapeMode, inAttribute, escapeLt)
             }
             return
         }
@@ -790,7 +794,7 @@ public final class Entities: Sendable {
                     case TokeniserStateVars.ampersandByte:
                         accum.append(ampEntityUTF8)
                     case TokeniserStateVars.lessThanByte:
-                        if !inAttribute || escapeMode == .xhtml {
+                        if !inAttribute || escapeLt {
                             accum.append(ltEntityUTF8)
                         } else {
                             accum.append(b)
@@ -852,6 +856,7 @@ public final class Entities: Sendable {
         _ stripLeadingWhite: Bool
     ) {
         let escapeMode = out.escapeMode()
+        let escapeLt = out.escapesLtInAttributes
         let encoder = out.encoder()
         let encoderIsAscii = encoder == .ascii
         let encoderKnownToBeAbleToEncode = encoder == .utf8 || encoder == .utf16 || encoder == .unicode
@@ -859,7 +864,7 @@ public final class Entities: Sendable {
         if count == 1, !stripLeadingWhite, !normaliseWhite, let b = string.first {
             if !(encoderIsAscii && b >= asciiUpperLimitByte) &&
                 b != TokeniserStateVars.ampersandByte &&
-                !(b == TokeniserStateVars.lessThanByte && (!inAttribute || escapeMode == .xhtml)) &&
+                !(b == TokeniserStateVars.lessThanByte && (!inAttribute || escapeLt)) &&
                 !(b == TokeniserStateVars.greaterThanByte && !inAttribute) &&
                 !(b == TokeniserStateVars.quoteByte && inAttribute) {
                 accum.append(b)
@@ -886,7 +891,7 @@ public final class Entities: Sendable {
                 }
                 if containsNonBreakingSpace(buf) { return true }
                 if inAttribute {
-                    if escapeMode == .xhtml,
+                    if escapeLt,
                        memchr(base, Int32(TokeniserStateVars.lessThanByte), len) != nil {
                         return true
                     }
@@ -920,7 +925,7 @@ public final class Entities: Sendable {
                 }
                 if containsNonBreakingSpace(buf) { return true }
                 if inAttribute {
-                    if escapeMode == .xhtml,
+                    if escapeLt,
                        memchr(base, Int32(TokeniserStateVars.lessThanByte), len) != nil {
                         return true
                     }
@@ -983,7 +988,7 @@ public final class Entities: Sendable {
            count > 0 {
             string.withUnsafeBufferPointer { buf in
                 guard let base = buf.baseAddress else { return }
-                escapeFastAscii(accum, base, count, escapeMode, inAttribute)
+                escapeFastAscii(accum, base, count, escapeMode, inAttribute, escapeLt)
             }
             return
         }
@@ -1041,7 +1046,7 @@ public final class Entities: Sendable {
                     case TokeniserStateVars.ampersandByte:
                         accum.append(ampEntityUTF8)
                     case TokeniserStateVars.lessThanByte:
-                        if !inAttribute || escapeMode == .xhtml {
+                        if !inAttribute || escapeLt {
                             accum.append(ltEntityUTF8)
                         } else {
                             accum.append(b)
@@ -1101,6 +1106,7 @@ public final class Entities: Sendable {
         _ stripLeadingWhite: Bool
     ) {
         let escapeMode = out.escapeMode()
+        let escapeLt = out.escapesLtInAttributes
         let encoder = out.encoder()
         let encoderIsAscii = encoder == .ascii
         let encoderKnownToBeAbleToEncode = encoder == .utf8 || encoder == .utf16 || encoder == .unicode
@@ -1109,7 +1115,7 @@ public final class Entities: Sendable {
             let b = string[0]
             if !(encoderIsAscii && b >= asciiUpperLimitByte) &&
                 b != TokeniserStateVars.ampersandByte &&
-                !(b == TokeniserStateVars.lessThanByte && (!inAttribute || escapeMode == .xhtml)) &&
+                !(b == TokeniserStateVars.lessThanByte && (!inAttribute || escapeLt)) &&
                 !(b == TokeniserStateVars.greaterThanByte && !inAttribute) &&
                 !(b == TokeniserStateVars.quoteByte && inAttribute) {
                 accum.append(b)
@@ -1136,7 +1142,7 @@ public final class Entities: Sendable {
                 }
                 if containsNonBreakingSpace(buf) { return true }
                 if inAttribute {
-                    if escapeMode == .xhtml,
+                    if escapeLt,
                        memchr(base, Int32(TokeniserStateVars.lessThanByte), len) != nil {
                         return true
                     }
@@ -1170,7 +1176,7 @@ public final class Entities: Sendable {
                 }
                 if containsNonBreakingSpace(buf) { return true }
                 if inAttribute {
-                    if escapeMode == .xhtml,
+                    if escapeLt,
                        memchr(base, Int32(TokeniserStateVars.lessThanByte), len) != nil {
                         return true
                     }
@@ -1199,7 +1205,7 @@ public final class Entities: Sendable {
            count > 0 {
             string.withUnsafeBytes { buf in
                 guard let base = buf.baseAddress else { return }
-                escapeFastAscii(accum, base, count, escapeMode, inAttribute)
+                escapeFastAscii(accum, base, count, escapeMode, inAttribute, escapeLt)
             }
             return
         }
@@ -1258,7 +1264,7 @@ public final class Entities: Sendable {
                     case TokeniserStateVars.ampersandByte:
                         accum.append(ampEntityUTF8)
                     case TokeniserStateVars.lessThanByte:
-                        if !inAttribute || escapeMode == .xhtml {
+                        if !inAttribute || escapeLt {
                             accum.append(ltEntityUTF8)
                         } else {
                             accum.append(b)

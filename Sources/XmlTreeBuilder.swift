@@ -18,6 +18,8 @@ import Foundation
  */
 public class XmlTreeBuilder: TreeBuilder {
     private var isParsingDeclaration = false
+    private var openTagIndices: [[UInt8]: [Int]] = [:]
+    private var openTagStackCount: Int = 0
     private static let xhtmlNamespaceBytes: [UInt8] = Array("http://www.w3.org/1999/xhtml".utf8)
     private static let svgNamespaceBytes: [UInt8] = Array("http://www.w3.org/2000/svg".utf8)
     private static let mathmlNamespaceBytes: [UInt8] = Array("http://www.w3.org/1998/Math/MathML".utf8)
@@ -54,6 +56,7 @@ public class XmlTreeBuilder: TreeBuilder {
     }
 
     private func initialiseXmlDocument() {
+        openTagIndices.removeAll(keepingCapacity: true)
         defaultNamespaceStack.removeAll(keepingCapacity: true)
         currentDefaultNamespace = .other
         if !prefixNamespaceStacks.isEmpty {
@@ -63,8 +66,14 @@ public class XmlTreeBuilder: TreeBuilder {
             prefixNamespaceUndoStack.removeAll(keepingCapacity: true)
         }
         stack.append(doc) // place the document onto the stack. differs from HtmlTreeBuilder (not on stack)
+        openTagIndices[doc.nodeNameUTF8(), default: []].append(0)
+        openTagStackCount = stack.count
         doc.outputSettings().syntax(syntax: OutputSettings.Syntax.xml)
         doc.parsedAsXml = true
+    }
+
+    override func parsedOpenElementCount() -> Int {
+        stack.count - (stack.first === doc ? 1 : 0)
     }
     
     override public func process(_ token: Token) throws -> Bool {
@@ -114,7 +123,6 @@ public class XmlTreeBuilder: TreeBuilder {
         while end > start && isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
         let len = end - start
         guard len >= 5 else { return false }
-        // Fast reject on first byte ('x' / 'X').
         guard (bytes[start] | 0x20) == 120 else { return false }
         guard (bytes[start + 1] | 0x20) == 109,
               (bytes[start + 2] | 0x20) == 108,
@@ -224,7 +232,7 @@ public class XmlTreeBuilder: TreeBuilder {
     @inline(__always)
     private func insertNode(_ node: Node)throws {
         let parent: Element = stack.last ?? doc
-        if isBulkBuilding, node._parentNode == nil {
+        if isBulkBuilding, node._parentNode == nil && node._detachedParentNode == nil {
             node.setParentNodeBulk(parent)
             parent.childNodes.append(node)
             node.setSiblingIndex(parent.childNodes.count - 1)
@@ -241,21 +249,17 @@ public class XmlTreeBuilder: TreeBuilder {
         let tag: Tag = try startTag.resolveTag(settings, isSelfClosing: isSelfClosing)
         // todo: wonder if for xml parsing, should treat all tags as unknown? because it's not html.
         let skipChildReserve = isSelfClosing || isBulkBuilding
+        if !isSelfClosing {
+            try ensureCanOpenElement()
+        }
         let el: Element
         if let attributes = startTag._attributes {
             el = try Element(tag, baseUri, settings.normalizeAttributes(attributes), skipChildReserve: skipChildReserve)
         } else {
             el = Element(tag, baseUri, skipChildReserve: skipChildReserve)
         }
-        // XHTML EPUBs use XML tree construction: vocabulary comes from xmlns,
-        // not HTML's tag-name-driven SVG/MathML switching rules.
         let elementDepth = stack.count
-        let pushedNamespaces: Bool
-        if let attrs = el.attributes {
-            pushedNamespaces = pushXmlnsDeclarations(from: attrs, depth: elementDepth)
-        } else {
-            pushedNamespaces = false
-        }
+        let pushedXmlns = el.attributes.map { pushXmlnsDeclarations(from: $0, depth: elementDepth) } ?? false
         el.elementNamespace = resolveElementNamespace(for: el.tagNameUTF8())
         if let range = startTag.sourceRange {
             if isSelfClosing {
@@ -264,18 +268,26 @@ public class XmlTreeBuilder: TreeBuilder {
                 el.setSourceRange(range, complete: false)
             }
         }
-        try insertNode(el)
+        do {
+            try insertNode(el)
+        } catch {
+            if pushedXmlns { popNamespaces(toDepth: elementDepth) }
+            throw error
+        }
         if isSelfClosing {
-            if pushedNamespaces {
-                popNamespaces(toDepth: elementDepth)
-            }
+            if pushedXmlns { popNamespaces(toDepth: elementDepth) }
             tokeniser.acknowledgeSelfClosingFlag()
         } else {
+            let index = stack.count
             stack.append(el)
+            if index == openTagStackCount {
+                openTagIndices[el.nodeNameUTF8(), default: []].append(index)
+                openTagStackCount = stack.count
+            }
         }
         return el
     }
-    
+
     func insert(_ commentToken: Token.Comment)throws {
         let comment: Comment = Comment(slice: commentToken.takeDataSlice(), baseUri)
         var insert: Node = comment
@@ -285,16 +297,19 @@ public class XmlTreeBuilder: TreeBuilder {
             if (data.count > 1 && (data.startsWith("!") || data.startsWith("?"))) {
                 // Only elements from this helper parse can become declaration targets.
                 // Nested bogus comments must not recursively invoke another XML parser.
+                let declarationBuilder = XmlTreeBuilder()
+                declarationBuilder.isParsingDeclaration = true
+                // Declaration attributes must obey the same normalization and
+                // retention settings as attributes on ordinary XML elements.
+                let declarationParser = Parser(declarationBuilder).settings(settings)
                 let stripsTrailingDelimiter = data.hasSuffix("?") || data.hasSuffix("!")
                 let innerLength = data.count - (stripsTrailingDelimiter ? 2 : 1)
                 if innerLength > 0 {
-                    let declarationBuilder = XmlTreeBuilder()
-                    declarationBuilder.isParsingDeclaration = true
-                    let doc: Document = try SwiftSoup.parse("<" + data.substring(1, innerLength) + ">", String(decoding: baseUri, as: UTF8.self), Parser(declarationBuilder))
+                    let doc: Document = try SwiftSoup.parse("<" + data.substring(1, innerLength) + ">", String(decoding: baseUri, as: UTF8.self), declarationParser)
                     // Malformed declarations may parse as text or comments only.
                     // Keep the original bogus comment when there is no target element.
                     if let el = doc.children().first() {
-                        insert = XmlDeclaration(settings.normalizeTag(el.tagNameUTF8()), comment.getBaseUriUTF8(), data.startsWith("!"))
+                        insert = XmlDeclaration(el.tagNameUTF8(), comment.getBaseUriUTF8(), data.startsWith("!"))
                         insert.getAttributes()?.addAll(incoming: el.getAttributes())
                     }
                 }
@@ -346,13 +361,37 @@ public class XmlTreeBuilder: TreeBuilder {
     @inline(__always)
     private func popStackToClose(_ endTag: Token.EndTag) throws {
         let elName = try endTag.name()
-        
-        // Find the index of the first matching tag from the top
+
+        if type(of: settings) == ParseSettings.self,
+           isBulkBuilding,
+           stack.count == openTagStackCount {
+            guard let index = openTagIndices[elName]?.last else {
+                return
+            }
+            if index < stack.count && stack[index].nodeNameUTF8() == elName {
+                if let endRange = endTag.sourceRange {
+                    stack[index].setSourceRangeEnd(endRange.end)
+                }
+                var i = stack.count
+                while i > index {
+                    i &-= 1
+                    let poppedName = stack[i].nodeNameUTF8()
+                    _ = openTagIndices[poppedName]?.popLast()
+                }
+                stack.removeSubrange(index..<stack.count)
+                openTagStackCount = stack.count
+                popNamespaces(toDepth: index)
+                return
+            }
+            // Stack was externally mutated while keeping the same count; fall back.
+            openTagStackCount = -1
+        }
+
+        // Fallback if external code mutated the public stack directly.
         let targetIndex = stack.lastIndex {
             $0.nodeNameUTF8() == elName
         }
-        
-        // If found, remove everything from that element upward
+
         if let index = targetIndex {
             if let endRange = endTag.sourceRange {
                 stack[index].setSourceRangeEnd(endRange.end)
@@ -363,6 +402,8 @@ public class XmlTreeBuilder: TreeBuilder {
     }
     
     func parseFragment(_ inputFragment: [UInt8], _ baseUri: [UInt8], _ errors: ParseErrorList, _ settings: ParseSettings) throws -> Array<Node> {
+        beginBulkAppend()
+        defer { endBulkAppend() }
         initialiseParse(inputFragment, baseUri, errors, settings)
         try runParser()
         return doc.getChildNodes()

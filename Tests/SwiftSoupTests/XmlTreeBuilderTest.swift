@@ -278,7 +278,23 @@ class XmlTreeBuilderTest: XCTestCase {
         _ = try SwiftSoup.parse(html)
     }
 
-    func testXmlNamespaceScopingAndLazyAttributes() throws {
+    func testMalformedXmlDeclarationWithoutTrailingDelimiterPreservesAttributes() throws {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"><root/>"
+        let doc = try SwiftSoup.parse(xml, "", Parser.xmlParser())
+        guard let decl = doc.childNode(0) as? XmlDeclaration else {
+            return XCTFail("Expected XmlDeclaration, got \(type(of: doc.childNode(0)))")
+        }
+        XCTAssertEqual(decl.name(), "xml")
+        XCTAssertEqual(try decl.attr("version"), "1.0")
+        XCTAssertEqual(try decl.attr("encoding"), "UTF-8")
+    }
+
+    func testEmptyXmlDeclarationDelimitersStayBogusComment() throws {
+        let doc = try SwiftSoup.parse("<??><root/>", "", Parser.xmlParser())
+        XCTAssertTrue(doc.childNode(0) is Comment)
+    }
+
+    func testXmlNamespaceStackPreservesDeferredAttributesAndResolvesNamespaces() throws {
         let xml = """
         <html xmlns="http://www.w3.org/1999/xhtml" xmlns:s="http://www.w3.org/2000/svg">
           <body class="ebook">
@@ -321,62 +337,6 @@ class XmlTreeBuilderTest: XCTestCase {
         XCTAssertEqual(mathMi.namespace(), .mathml)
         XCTAssertEqual(selfClosingMath.namespace(), .mathml)
         XCTAssertEqual(trailingSpan.namespace(), .html)
-    }
-
-    func testBogusXmlCommentsDoNotCrashOrTruncate() throws {
-        for xml in ["<??><root/>", "<! ><root/>", "<?1?><root/>"] {
-            let doc = try SwiftSoup.parse(xml, "", Parser.xmlParser())
-            XCTAssertEqual(try doc.select("root").size(), 1, xml)
-        }
-        let declDoc = try SwiftSoup.parse("<?foo><root/>", "", Parser.xmlParser())
-        let decl = try XCTUnwrap(declDoc.getChildNodes().first as? XmlDeclaration)
-        XCTAssertEqual(decl.name(), "foo")
-    }
-
-    func testRetainedChildAndAttributesClearBackReferencesOnParentDeinit() throws {
-        var retainedChild: Element?
-        var retainedGrandchild: Element?
-        var retainedAttrs: Attributes?
-        try autoreleasepool {
-            let doc = try SwiftSoup.parse(
-                "<html><body><div class=\"box\"><p id=\"p1\"><span>hi</span></p></div></body></html>",
-                "",
-                Parser.xmlParser()
-            )
-            let div = try XCTUnwrap(doc.select("div").first())
-            retainedAttrs = div.getAttributes()
-            retainedChild = try XCTUnwrap(doc.select("p").first())
-            retainedGrandchild = try XCTUnwrap(doc.select("span").first())
-            XCTAssertNotNil(retainedChild?.parentNode)
-            XCTAssertNotNil(retainedAttrs?.ownerNode)
-        }
-        // Parent Document & div deinitialized: surviving child clears parentNode,
-        // surviving grandchild keeps its live parentNode (p), and div's Attributes clears ownerNode.
-        XCTAssertNil(retainedChild?.parentNode)
-        XCTAssertTrue(retainedGrandchild?.parentNode === retainedChild)
-        XCTAssertNil(retainedAttrs?.ownerNode)
-        try retainedAttrs?.put("data-after", "ok")
-        XCTAssertEqual(retainedAttrs?.get(key: "data-after"), "ok")
-    }
-
-    func testDetachedCopyAndSetParentNodeDoNotDangleOnParentDeinit() throws {
-        var detachedCopy: Node?
-        var manuallyParented: Element?
-        try autoreleasepool {
-            let tempParent = try Element(Tag.valueOf("div"), "")
-            let source = try Element(Tag.valueOf("span"), "")
-            detachedCopy = source.copy(parent: tempParent)
-            XCTAssertTrue(detachedCopy?.parentNode === tempParent)
-
-            let child = try Element(Tag.valueOf("b"), "")
-            try child.setParentNode(tempParent)
-            XCTAssertTrue(child.parentNode === tempParent)
-            manuallyParented = child
-        }
-        // tempParent deallocated without owning either node in childNodes;
-        // both weak detached back-references must nil out safely.
-        XCTAssertNil(detachedCopy?.parentNode)
-        XCTAssertNil(manuallyParented?.parentNode)
     }
 
 }

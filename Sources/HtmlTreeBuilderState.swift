@@ -137,19 +137,39 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
     ]
 
     private static func documentMode(_ token: Token.Doctype) -> Document.QuirksMode {
+        if token.isForceQuirks() {
+            return .quirks
+        }
+        let nameBytes = token.getName()
+        guard nameBytes.count == 4,
+              Attributes.asciiLowercase(nameBytes[0]) == 0x68, // h
+              Attributes.asciiLowercase(nameBytes[1]) == 0x74, // t
+              Attributes.asciiLowercase(nameBytes[2]) == 0x6D, // m
+              Attributes.asciiLowercase(nameBytes[3]) == 0x6C  // l
+        else {
+            return .quirks
+        }
+        let publicBytes = token.getPublicIdentifier()
+        let systemBytes = token.getSystemIdentifier()
+        if publicBytes.isEmpty && systemBytes.isEmpty {
+            return .noQuirks
+        }
         func asciiLower(_ bytes: [UInt8]) -> String {
             String(decoding: bytes.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
         }
-        let name = asciiLower(token.getName())
-        let publicID = asciiLower(token.getPublicIdentifier())
-        let systemID = asciiLower(token.getSystemIdentifier())
+        if !systemBytes.isEmpty,
+           asciiLower(systemBytes) == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" {
+            return .quirks
+        }
+        guard !publicBytes.isEmpty else {
+            return .noQuirks
+        }
+        let publicID = asciiLower(publicBytes)
         let html4 = publicID.hasPrefix("-//w3c//dtd html 4.01 frameset//")
             || publicID.hasPrefix("-//w3c//dtd html 4.01 transitional//")
-        if token.isForceQuirks() || name != "html"
-            || quirksPublicIdentifierPrefixes.contains(where: { publicID.hasPrefix($0) })
+        if quirksPublicIdentifierPrefixes.contains(where: { publicID.hasPrefix($0) })
             || ["-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html"].contains(publicID)
-            || (html4 && !token.hasSystemIdentifier)
-            || systemID == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" {
+            || (html4 && !token.hasSystemIdentifier) {
             return .quirks
         }
         if publicID.hasPrefix("-//w3c//dtd xhtml 1.0 frameset//")
@@ -160,45 +180,60 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
         return .noQuirks
     }
 
+    private static let templateUTF8: [UInt8] = "template".utf8Array
+
+    @inline(__always)
+    private var acceptsTemplateBoundary: Bool {
+        switch self {
+        case .InHead, .InBody, .InTable, .InColumnGroup, .InCaption, .InTableBody, .InRow, .InCell, .InSelect, .InSelectInTable, .InTemplate:
+            return true
+        default:
+            return false
+        }
+    }
+
     func process(_ t: Token, _ tb: HtmlTreeBuilder) throws -> Bool {
         // Text and pending table characters must finish their tokenizer/flush
         // work before a template boundary can change the insertion mode.
-        let acceptsTemplate = [.InHead, .InBody, .InTable, .InColumnGroup,
-            .InCaption, .InTableBody, .InRow, .InCell, .InSelect,
-            .InSelectInTable, .InTemplate].contains(self)
-        if acceptsTemplate {
-            if t.startTagNormalNameEquals("template".utf8Array) {
-                try tb.beginTemplate(t.asStartTag())
-                return true
+        if t.type == .StartTag || t.type == .EndTag || (t.type == .EOF && tb.hasTemplateMode()) {
+            if acceptsTemplateBoundary {
+                if t.startTagNormalNameEquals(Self.templateUTF8) {
+                    try tb.beginTemplate(t.asStartTag())
+                    return true
+                }
+                if t.isEndTag(), t.asEndTag().normalNameEquals(Self.templateUTF8) {
+                    return try tb.endTemplate()
+                }
+                if t.isEOF(), tb.hasTemplateMode() { return try tb.processTemplate(t) }
             }
-            if t.isEndTag(), t.asEndTag().normalNameEquals("template".utf8Array) {
-                return try tb.endTemplate()
+            if self == .InBody {
+                if tb.hasTemplateMode() {
+                    if t.isStartTag() {
+                        let start = t.asStartTag()
+                        if start.normalNameEquals(UTF8Arrays.html) || start.normalNameEquals(UTF8Arrays.body)
+                            || start.normalNameEquals(UTF8Arrays.frameset) { return false }
+                        if start.normalNameEquals(UTF8Arrays.form) {
+                            if try tb.inButtonScope(UTF8Arrays.p) { try tb.processEndTag(UTF8Arrays.p) }
+                            try tb.insert(start)
+                            return true
+                        }
+                    } else if t.isEndTag(), t.asEndTag().normalNameEquals(UTF8Arrays.form) {
+                        guard try tb.inScope(UTF8Arrays.form) else { return false }
+                        tb.generateImpliedEndTags()
+                        tb.popStackToClose(UTF8Arrays.form)
+                        return true
+                    }
+                }
+                if t.isStartTag(),
+                   t.startTagNormalNameEquals(UTF8Arrays.svg) || t.startTagNormalNameEquals(UTF8Arrays.math) {
+                    try tb.reconstructFormattingElements()
+                    _ = try tb.insertForeign(t.asStartTag(), namespace: t.startTagNormalNameEquals(UTF8Arrays.svg) ? .svg : .mathml)
+                    tb.framesetOk(false)
+                    return true
+                }
+            } else if self == .InTable, tb.hasTemplateMode(), t.startTagNormalNameEquals(UTF8Arrays.form) {
+                return false
             }
-            if t.isEOF(), tb.hasTemplateMode() { return try tb.processTemplate(t) }
-        }
-        if self == .InBody, tb.hasTemplateMode(), t.isStartTag() {
-            let start = t.asStartTag()
-            if start.normalNameEquals(UTF8Arrays.html) || start.normalNameEquals(UTF8Arrays.body)
-                || start.normalNameEquals(UTF8Arrays.frameset) { return false }
-            if start.normalNameEquals(UTF8Arrays.form) {
-                if try tb.inButtonScope(UTF8Arrays.p) { try tb.processEndTag(UTF8Arrays.p) }
-                try tb.insert(start)
-                return true
-            }
-        }
-        if self == .InBody, tb.hasTemplateMode(), t.isEndTag(), t.asEndTag().normalNameEquals(UTF8Arrays.form) {
-            guard try tb.inScope(UTF8Arrays.form) else { return false }
-            tb.generateImpliedEndTags()
-            tb.popStackToClose(UTF8Arrays.form)
-            return true
-        }
-        if self == .InTable, tb.hasTemplateMode(), t.startTagNormalNameEquals(UTF8Arrays.form) { return false }
-        if self == .InBody, t.isStartTag(),
-           t.startTagNormalNameEquals(UTF8Arrays.svg) || t.startTagNormalNameEquals(UTF8Arrays.math) {
-            try tb.reconstructFormattingElements()
-            _ = try tb.insertForeign(t.asStartTag(), namespace: t.startTagNormalNameEquals(UTF8Arrays.svg) ? .svg : .mathml)
-            tb.framesetOk(false)
-            return true
         }
         switch self {
         case .InTemplate:
@@ -404,9 +439,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 } else if TagSets.baseEtc3.containsCaseInsensitive(startTag) {
                     tb.error(self)
                     let head: Element = tb.getHeadElement()!
-                    tb.push(head)
+                    try tb.push(head)
+                    defer { tb.removeFromStack(head) }
                     try tb.process(t, .InHead)
-                    tb.removeFromStack(head)
                 } else if startTag.normalNameEquals(UTF8Arrays.head) {
                     tb.error(self)
                     return false
@@ -559,39 +594,29 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                     tb.popStackToClose(name)
                     return true
                 }
-                let stack: Array<Element> = tb.stack
-                var i = stack.count
-                while i > 0 {
-                    i -= 1
-                    let node = stack[i]
-                    if let tagId {
-                        if node._tag.tagId == tagId {
-                            tb.generateImpliedEndTags(name)
-                            if let currentTagId = tb.currentElement()?._tag.tagId, currentTagId != tagId {
-                                tb.error(self)
-                            }
-                            if Constants.InBodyEndAdoptionFormatters.containsTagId(tagId) {
-                                tb.removeFromActiveFormattingElements(node)
-                            }
-                            tb.popStackToClose(name)
-                            break
-                        }
-                    } else if node.nodeNameUTF8().equals(name) {
-                        tb.generateImpliedEndTags(name)
-                        if let currentName = tb.currentElement()?.nodeNameUTF8(),
-                           !currentName.equals(name) {
+                let (found, hitSpecial) = tb.findAnyOtherEndTagTarget(name, tagId: tagId)
+                if let node = found {
+                    tb.generateImpliedEndTags(name)
+                    if let current = tb.currentElement() {
+                        if let tagId {
+                            if current._tag.tagId != tagId { tb.error(self) }
+                        } else if !current.nodeNameUTF8().equals(name) {
                             tb.error(self)
                         }
-                        if Constants.InBodyEndAdoptionFormatters.contains(name) {
+                    }
+                    if let tagId {
+                        if Constants.InBodyEndAdoptionFormatters.containsTagId(tagId) {
                             tb.removeFromActiveFormattingElements(node)
                         }
-                        tb.popStackToClose(name)
-                        break
+                    } else if Constants.InBodyEndAdoptionFormatters.contains(name) {
+                        tb.removeFromActiveFormattingElements(node)
                     }
-                    if (tb.isSpecial(node)) {
-                        tb.error(self)
-                        return false
-                    }
+                    tb.popStackToClose(name)
+                    return true
+                }
+                if hitSpecial {
+                    tb.error(self)
+                    return false
                 }
                 return true
             }
@@ -676,7 +701,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                     }
                     try reconstructFormattingIfNeeded()
                     let a = try tb.insert(startTag)
-                    tb.pushActiveFormattingElements(a)
+                    try tb.pushActiveFormattingElements(a)
                 case .span:
                     // same as final else, but short circuits lots of checks
                     try reconstructFormattingIfNeeded()
@@ -692,29 +717,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         didCloseLi = true
                     }
                     if !didCloseLi {
-                        let stack: Array<Element> = tb.stack
-                        var i = stack.count
-                        while i > 1 {
-                            i -= 1
-                            let el: Element = stack[i]
-                            let tagId = el._tag.tagId
-                            if tagId != .none {
-                                if tagId == .li {
-                                    try tb.processEndTag(UTF8Arrays.li)
-                                    break
-                                }
-                                if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.containsTagId(tagId)) {
-                                    break
-                                }
-                            } else {
-                                if el.nodeNameUTF8().equals(UTF8Arrays.li) {
-                                    try tb.processEndTag(UTF8Arrays.li)
-                                    break
-                                }
-                                if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.contains(el.nodeNameUTF8())) {
-                                    break
-                                }
-                            }
+                        if let el = tb.topNonLiBreakerSpecialElementAboveRoot(),
+                           el._tag.tagId == .li || el.nodeNameUTF8().equals(UTF8Arrays.li) {
+                            try tb.processEndTag(UTF8Arrays.li)
                         }
                     }
                     try closePIfInButtonScope()
@@ -722,7 +727,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 case .em, .strong, .b, .i, .small:
                     try reconstructFormattingIfNeeded()
                     let el: Element = try tb.insert(startTag)
-                    tb.pushActiveFormattingElements(el)
+                    try tb.pushActiveFormattingElements(el)
                 case .dd, .dt:
                     tb.framesetOk(false)
                     var didCloseDdDt = false
@@ -736,28 +741,10 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         didCloseDdDt = true
                     }
                     if !didCloseDdDt {
-                        let stack: Array<Element> = tb.stack
-                        var i = stack.count
-                        while i > 1 {
-                            i -= 1
-                            let el: Element = stack[i]
+                        if let el = tb.topNonLiBreakerSpecialElementAboveRoot() {
                             let tagId = el._tag.tagId
-                            if tagId != .none {
-                                if tagId == .dd || tagId == .dt {
-                                    try tb.processEndTag(el.nodeNameUTF8())
-                                    break
-                                }
-                                if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.containsTagId(tagId)) {
-                                    break
-                                }
-                            } else {
-                                if tagId == .dd || tagId == .dt || Constants.DdDt.contains(el.nodeNameUTF8()) {
-                                    try tb.processEndTag(el.nodeNameUTF8())
-                                    break
-                                }
-                                if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.contains(el.nodeNameUTF8())) {
-                                    break
-                                }
+                            if tagId == .dd || tagId == .dt || (tagId == .none && Constants.DdDt.contains(el.nodeNameUTF8())) {
+                                try tb.processEndTag(el.nodeNameUTF8())
                             }
                         }
                     }
@@ -782,7 +769,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 case .applet, .marquee, .object:
                     try reconstructFormattingIfNeeded()
                     try tb.insert(startTag)
-                    tb.insertMarkerToFormattingElements()
+                    try tb.insertMarkerToFormattingElements()
                     tb.framesetOk(false)
                 case .embed:
                     try tb.insertEmpty(startTag)
@@ -820,9 +807,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         if let attrs = startTag._attributes,
                            let html = tb.getFromStack(UTF8Arrays.html) {
                             let htmlAttrs = html.getAttributes()!
-                            for attr in attrs.asList() where !htmlAttrs.hasKeyIgnoreCase(key: attr.getKeyUTF8()) {
-                                htmlAttrs.put(attribute: attr)
-                            }
+                            htmlAttrs.addAllIfAbsentIgnoreCase(incoming: attrs)
                         }
                     }
                 case .body:
@@ -832,9 +817,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         startTag.ensureAttributes()
                         if let attrs = startTag._attributes {
                             let bodyAttrs = body.getAttributes()!
-                            for attr in attrs.asList() where !bodyAttrs.hasKeyIgnoreCase(key: attr.getKeyUTF8()) {
-                                bodyAttrs.put(attribute: attr)
-                            }
+                            bodyAttrs.addAllIfAbsentIgnoreCase(incoming: attrs)
                         }
                     }
                 case .input:
@@ -853,15 +836,15 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                     tb.framesetOk(false)
                 case .meta, .script, .style, .title:
                     return try tb.process(t, .InHead)
+                case .textarea:
+                    try HtmlTreeBuilderState.handleRcData(startTag, tb)
+                    tb.ignoreNextLineFeed = true
+                    tb.framesetOk(false)
                 case .iframe:
                     tb.framesetOk(false)
                     try HtmlTreeBuilderState.handleRawtext(startTag, tb)
                 case .noembed:
                     try HtmlTreeBuilderState.handleRawtext(startTag, tb)
-                case .textarea:
-                    try HtmlTreeBuilderState.handleRcData(startTag, tb)
-                    // Retain SwiftSoup's existing leading-whitespace policy.
-                    tb.framesetOk(false)
                 case .select:
                     try reconstructFormattingIfNeeded()
                     try tb.insert(startTag)
@@ -881,29 +864,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                     @inline(__always)
                     func handleLiStart() throws {
                         tb.framesetOk(false)
-                        let stack: Array<Element> = tb.stack
-                        var i = stack.count
-                        while i > 1 {
-                            i -= 1
-                            let el: Element = stack[i]
-                            let tagId = el._tag.tagId
-                            if tagId != .none {
-                                if tagId == .li {
-                                    try tb.processEndTag(UTF8Arrays.li)
-                                    break
-                                }
-                                if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.containsTagId(tagId)) {
-                                    break
-                                }
-                            } else {
-                                if el.nodeNameUTF8().equals(UTF8Arrays.li) {
-                                    try tb.processEndTag(UTF8Arrays.li)
-                                    break
-                                }
-                                if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.contains(el.nodeNameUTF8())) {
-                                    break
-                                }
-                            }
+                        if let el = tb.topNonLiBreakerSpecialElementAboveRoot(),
+                           el._tag.tagId == .li || el.nodeNameUTF8().equals(UTF8Arrays.li) {
+                            try tb.processEndTag(UTF8Arrays.li)
                         }
                         if (try tb.inButtonScope(UTF8Arrays.p)) {
                             try tb.processEndTag(UTF8Arrays.p)
@@ -941,7 +904,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         if Constants.Formatters.containsTagId(tagId) {
                             try reconstructFormattingIfNeeded()
                             let el: Element = try tb.insert(startTag)
-                            tb.pushActiveFormattingElements(el)
+                            try tb.pushActiveFormattingElements(el)
                             return true
                         }
                         if Constants.InBodyStartEmptyFormatters.containsTagId(tagId) {
@@ -983,7 +946,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         if Constants.InBodyStartApplets.containsTagId(tagId) {
                             try reconstructFormattingIfNeeded()
                             try tb.insert(startTag)
-                            tb.insertMarkerToFormattingElements()
+                            try tb.insertMarkerToFormattingElements()
                             tb.framesetOk(false)
                             return true
                         }
@@ -1036,7 +999,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         } else if Constants.Formatters.contains(nameSlice) {
                             try reconstructFormattingIfNeeded()
                             let el: Element = try tb.insert(startTag)
-                            tb.pushActiveFormattingElements(el)
+                            try tb.pushActiveFormattingElements(el)
                         } else if Constants.InBodyStartEmptyFormatters.contains(nameSlice) {
                             try reconstructFormattingIfNeeded()
                             try tb.insertEmpty(startTag)
@@ -1085,28 +1048,10 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                             try handleLiStart()
                         } else if Constants.DdDt.contains(nameSlice) {
                             tb.framesetOk(false)
-                            let stack: Array<Element> = tb.stack
-                            var i = stack.count
-                            while i > 1 {
-                                i -= 1
-                                let el: Element = stack[i]
+                            if let el = tb.topNonLiBreakerSpecialElementAboveRoot() {
                                 let tagId = el._tag.tagId
-                                if tagId != .none {
-                                    if tagId == .dd || tagId == .dt {
-                                        try tb.processEndTag(el.nodeNameUTF8())
-                                        break
-                                    }
-                                    if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.containsTagId(tagId)) {
-                                        break
-                                    }
-                                } else {
-                                    if Constants.DdDt.contains(el.nodeNameUTF8()) {
-                                        try tb.processEndTag(el.nodeNameUTF8())
-                                        break
-                                    }
-                                    if (tb.isSpecial(el) && !Constants.InBodyStartLiBreakers.contains(el.nodeNameUTF8())) {
-                                        break
-                                    }
+                                if tagId == .dd || tagId == .dt || (tagId == .none && Constants.DdDt.contains(el.nodeNameUTF8())) {
+                                    try tb.processEndTag(el.nodeNameUTF8())
                                 }
                             }
                             if (try tb.inButtonScope(UTF8Arrays.p)) {
@@ -1116,7 +1061,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         } else if Constants.InBodyStartApplets.contains(nameSlice) {
                             try reconstructFormattingIfNeeded()
                             try tb.insert(startTag)
-                            tb.insertMarkerToFormattingElements()
+                            try tb.insertMarkerToFormattingElements()
                             tb.framesetOk(false)
                         } else if Constants.InBodyStartMedia.contains(nameSlice) {
                             try tb.insertEmpty(startTag)
@@ -1285,13 +1230,46 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                             try commonAncestor!.appendChild(lastNode!)
                         }
 
-                        let adopter: Element = Element(formatEl!.tag(), tb.getBaseUri())
-                        adopter.getAttributes()?.addAll(incoming: formatEl!.getAttributes())
-                        let childNodes: [Node] = furthestBlock!.getChildNodes()
-                        for childNode: Node in childNodes {
-                            try adopter.appendChild(childNode) // append will reparent. thus the clone to avoid concurrent mod.
+                        let adopter: Element
+                        if let clonedAttributes = formatEl!.attributes?.cloneForParserIfNonEmpty() {
+                            adopter = Element(formatEl!.tag(), tb.getBaseUri(), clonedAttributes, skipChildReserve: tb.isBulkBuilding)
+                            tb.registerPendingAttributes(adopter)
+                        } else {
+                            adopter = Element(formatEl!.tag(), tb.getBaseUri(), skipChildReserve: tb.isBulkBuilding)
                         }
-                        try furthestBlock?.appendChild(adopter)
+                        let furthest = furthestBlock!
+                        if !furthest.childNodes.isEmpty {
+                            // Bulk-transfer children in O(M) instead of repeated index-0
+                            // removeChild + reindexChildren calls during appendChild.
+                            let movedChildren = furthest.childNodes
+                            furthest.childNodes.removeAll(keepingCapacity: false)
+                            adopter.childNodes = movedChildren
+                            let isBulkBuilding = tb.isBulkBuilding
+                            var hadElementChild = false
+                            for index in movedChildren.indices {
+                                let child = movedChildren[index]
+                                child.setSiblingIndex(index)
+                                if isBulkBuilding {
+                                    child.setParentNodeBulk(adopter)
+                                } else {
+                                    child.setOwnedParentNode(adopter)
+                                    child.markSourceDirty()
+                                }
+                                if child is Element {
+                                    hadElementChild = true
+                                }
+                            }
+                            if !isBulkBuilding {
+                                furthest.markSourceDirty()
+                                if hadElementChild {
+                                    furthest.markQueryIndexesDirty()
+                                }
+                                furthest.bumpTextMutationVersion()
+                                adopter.markSourceDirty()
+                                adopter.bumpTextMutationVersion()
+                            }
+                        }
+                        try furthest.appendChild(adopter)
                         tb.removeFromActiveFormattingElements(formatEl)
                         // todo: insert the element into the list of active formatting elements at the position of the aforementioned bookmark.
                         tb.removeFromStack(formatEl!)
@@ -1578,9 +1556,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 tb.error(self)
                 var processed: Bool
                 if let cur = tb.currentElement(), TagSets.table.contains(cur.nodeNameUTF8()) {
-                    tb.setFosterInserts(true)
-                    processed = try tb.process(t, .InBody)
-                    tb.setFosterInserts(false)
+                    processed = try tb.withFosterInserts(true) {
+                        try tb.process(t, .InBody)
+                    }
                 } else {
                     processed = try tb.process(t, .InBody)
                 }
@@ -1617,7 +1595,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         return try tb.process(t)
                     case .caption:
                         tb.clearStackToTableContext()
-                        tb.insertMarkerToFormattingElements()
+                        try tb.insertMarkerToFormattingElements()
                         try tb.insert(startTag)
                         tb.transition(.InCaption)
                         return true
@@ -1661,7 +1639,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 if let name = startTag.normalName() {
                     if name == UTF8Arrays.caption {
                         tb.clearStackToTableContext()
-                        tb.insertMarkerToFormattingElements()
+                        try tb.insertMarkerToFormattingElements()
                         try tb.insert(startTag)
                         tb.transition(.InCaption)
                     } else if name == UTF8Arrays.colgroup {
@@ -1785,9 +1763,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                                 // InTable anything else section:
                                 tb.error(self)
                                 if inTable {
-                                    tb.setFosterInserts(true)
-                                    try tb.process(tempChar.data(slice), .InBody)
-                                    tb.setFosterInserts(false)
+                                    _ = try tb.withFosterInserts(true) {
+                                        try tb.process(tempChar.data(slice), .InBody)
+                                    }
                                 } else {
                                     try tb.process(tempChar.data(slice), .InBody)
                                 }
@@ -1799,9 +1777,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                                 // InTable anything else section:
                                 tb.error(self)
                                 if inTable {
-                                    tb.setFosterInserts(true)
-                                    try tb.process(tempChar.data(bytes), .InBody)
-                                    tb.setFosterInserts(false)
+                                    _ = try tb.withFosterInserts(true) {
+                                        try tb.process(tempChar.data(bytes), .InBody)
+                                    }
                                 } else {
                                     try tb.process(tempChar.data(bytes), .InBody)
                                 }
@@ -2078,7 +2056,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                         tb.clearStackToTableRowContext()
                         try tb.insert(startTag)
                         tb.transition(.InCell)
-                        tb.insertMarkerToFormattingElements()
+                        try tb.insertMarkerToFormattingElements()
                         return true
                     case .caption, .col, .colgroup, .tbody, .tfoot, .thead, .tr:
                         return try handleMissingTr(t, tb)
@@ -2091,7 +2069,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                     tb.clearStackToTableRowContext()
                     try tb.insert(startTag)
                     tb.transition(.InCell)
-                    tb.insertMarkerToFormattingElements()
+                    try tb.insertMarkerToFormattingElements()
                 } else if let name = name, TagSets.tableMix5.contains(name) {
                     return try handleMissingTr(t, tb)
                 } else {
@@ -2681,8 +2659,8 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
     // was contributing around 10% of parse GC load.
     fileprivate final class Constants {
         fileprivate static let InBodyStartToHead = ParsingStrings(["base", "basefont", "bgsound", "command", "link", "meta", "noframes", "script", "style", "template", "title"])
-        fileprivate static let InBodyStartPClosers = ParsingStrings(["address", "article", "aside", "blockquote", "center", "details", "dir", "div", "dl",
-                                                                "dialog", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "menu", "nav", "ol",
+        fileprivate static let InBodyStartPClosers = ParsingStrings(["address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
+                                                                "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "menu", "nav", "ol",
                                                                 "main", "p", "search", "section", "summary", "ul"])
         fileprivate static let Headings = ParsingStrings(["h1", "h2", "h3", "h4", "h5", "h6"])
         fileprivate static let InBodyStartPreListing = ParsingStrings(["pre", "listing"])
@@ -2696,9 +2674,9 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
         fileprivate static let InBodyStartOptions = ParsingStrings(["optgroup", "option"])
         fileprivate static let InBodyStartRuby = ParsingStrings(["rp", "rt"])
         fileprivate static let InBodyStartDrop = ParsingStrings(["caption", "col", "colgroup", "frame", "head", "tbody", "td", "tfoot", "th", "thead", "tr"])
-        fileprivate static let InBodyEndClosers = ParsingStrings(["address", "article", "aside", "blockquote", "button", "center", "details", "dir", "div",
+        fileprivate static let InBodyEndClosers = ParsingStrings(["address", "article", "aside", "blockquote", "button", "center", "details", "dialog", "dir", "div",
                                                              "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "listing", "menu",
-                                                             "nav", "ol", "pre", "section", "summary", "ul"])
+                                                             "main", "nav", "ol", "pre", "search", "section", "summary", "ul"])
         fileprivate static let InBodyEndAdoptionFormatters = ParsingStrings(["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"])
         fileprivate static let InBodyEndTableFosters = ParsingStrings(["table", "tbody", "tfoot", "thead", "tr"])
     }
