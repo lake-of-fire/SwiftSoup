@@ -231,6 +231,7 @@ open class Node: Equatable, Hashable {
     /// this is behaviourally identical to the default recursive release.
     private func tearDownChildNodesIteratively() {
         attributes?.removeOwner(self)
+        (self as? Element)?.selectorResultCache = nil
         if childNodes.isEmpty { return }
         let docSourceBuffer = (self is Document) ? self.sourceBuffer : nil
         var stack = childNodes
@@ -244,6 +245,7 @@ open class Node: Equatable, Hashable {
             var node = stack.removeLast()
             if isKnownUniquelyReferenced(&node) {
                 node.attributes?.removeOwner(node)
+                (node as? Element)?.selectorResultCache = nil
                 if !node.childNodes.isEmpty {
                     for child in node.childNodes {
                         if child._parentNode === node {

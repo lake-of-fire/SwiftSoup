@@ -150,6 +150,69 @@ final class OwnerDocumentLookupTest: XCTestCase {
         }
     }
 
+    func testDocumentDeinitPreservesSourceBufferForRetainedSubtrees() throws {
+        let sourceHTML = "<div><section><p data-k=\"orig\"><span>hello &amp; world</span></p></section><aside>dead</aside></div>"
+        let targetHTML = "<main><article>XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX</article></main>"
+
+        // 1. Direct child retained across Document.deinit
+        do {
+            var retainedDiv: Element!
+            weak var weakDoc: Document?
+            do {
+                let oldDoc = try SwiftSoup.parse(sourceHTML)
+                weakDoc = oldDoc
+                retainedDiv = try XCTUnwrap(oldDoc.select("div").first())
+            }
+            XCTAssertNil(weakDoc)
+            XCTAssertNil(retainedDiv.parentNode)
+            let span = try XCTUnwrap(retainedDiv.select("span").first())
+            let text = try XCTUnwrap(span.childNode(0) as? TextNode)
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+            XCTAssertEqual(text.originalHTML(), "hello &amp; world")
+
+            let newDoc = try SwiftSoup.parse(targetHTML)
+            newDoc.outputSettings().prettyPrint(pretty: false)
+            try XCTUnwrap(newDoc.body()).appendChild(retainedDiv)
+            XCTAssertEqual(try span.outerHtml(), "<span>hello &amp; world</span>")
+            XCTAssertEqual(span.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+        }
+
+        // 2. Deep descendant retained across Document.deinit after selectorResultCache is populated
+        do {
+            var retainedSpan: Element!
+            weak var weakDoc: Document?
+            weak var weakDeadSibling: Element?
+            weak var weakCachedSection: Element?
+            do {
+                let oldDoc = try SwiftSoup.parse(sourceHTML)
+                weakDoc = oldDoc
+                // Populate selectorResultCache (twice to pass doorkeeper admission)
+                _ = try oldDoc.select("section")
+                _ = try oldDoc.select("section")
+                _ = try oldDoc.select("aside")
+                _ = try oldDoc.select("aside")
+                weakCachedSection = try oldDoc.select("section").first()
+                weakDeadSibling = try oldDoc.select("aside").first()
+                retainedSpan = try XCTUnwrap(oldDoc.select("span").first())
+            }
+            XCTAssertNil(weakDoc)
+            XCTAssertNil(weakDeadSibling, "Dead cached sibling must deallocate cleanly with Document")
+            XCTAssertNil(weakCachedSection, "Unretained cached ancestor must deallocate cleanly with Document")
+            XCTAssertNil(retainedSpan.parentNode)
+
+            let text = try XCTUnwrap(retainedSpan.childNode(0) as? TextNode)
+            XCTAssertEqual(retainedSpan.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+            XCTAssertEqual(text.originalHTML(), "hello &amp; world")
+
+            let newDoc = try SwiftSoup.parse(targetHTML)
+            newDoc.outputSettings().prettyPrint(pretty: false)
+            try XCTUnwrap(newDoc.body()).appendChild(retainedSpan)
+            XCTAssertEqual(try retainedSpan.outerHtml(), "<span>hello &amp; world</span>")
+            XCTAssertEqual(retainedSpan.sourceSliceUTF8().map { String(decoding: $0, as: UTF8.self) }, "<span>hello &amp; world</span>")
+            XCTAssertEqual(text.originalHTML(), "hello &amp; world")
+        }
+    }
+
     private final class RedirectElement: Element {
         var redirect: Document?
         override func ownerDocument() -> Document? { redirect }
