@@ -202,11 +202,17 @@ open class DataNode: Node {
     @discardableResult
     @inline(__always)
     open func setWholeData(_ data: String) -> DataNode {
+        return setWholeDataUTF8(data.utf8Array)
+    }
+
+    @discardableResult
+    @inline(__always)
+    open func setWholeDataUTF8(_ data: [UInt8]) -> DataNode {
         rawDataSlice = nil
         rawDataSlices = nil
         rawDataSlicesCount = 0
         do {
-            try ensureAttributesForWrite().put(DataNode.DATA_KEY, data.utf8Array)
+            try ensureAttributesForWrite().put(DataNode.DATA_KEY, data)
         } catch {}
         markSourceDirty()
         return self
