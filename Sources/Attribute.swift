@@ -11,6 +11,8 @@ open class Attribute {
     // Installed only when a mutable reference escapes to a caller or is shared.
     // Weak ownership preserves the lifetime of detached attributes and DOM trees.
     internal var mutationOwners: [Weak<Attributes>]? = nil
+    internal var mutationOwnerIndex: [ObjectIdentifier: Int]? = nil
+    internal var mutationOwnerCleanupThreshold: Int = 16
 
     /// The element type of a dictionary: a tuple containing an individual
     /// key-value pair.
@@ -97,12 +99,16 @@ open class Attribute {
 
     // The caller validates or normalizes the key before entering this storage-only path.
     // Normalization must not invoke an arbitrary subclass setter.
-    internal func setNormalizedKey(_ key: ByteSlice) {
+    internal func setNormalizedKey(_ key: ByteSlice, skippingOwner: Attributes? = nil) {
         guard keySlice != key else { return }
         keySlice = key
         keyBytes = nil
         lowerKeySliceCache = nil
-        notifyMutationOwners(keyChanged: true)
+        notifyMutationOwners(
+            keyChanged: true,
+            newKeyHasUppercase: Attributes.containsAsciiUppercase(key),
+            skippingOwner: skippingOwner
+        )
     }
 
     @inline(__always)
@@ -160,6 +166,22 @@ open class Attribute {
         lowerTrimmedValueSliceCache = nil
         notifyMutationOwners(keyChanged: false)
         return old
+    }
+
+    /// Storage-only value update for built-in attributes during `compactAndMutate`,
+    /// coalescing notifications for `primaryOwner` while still notifying any other shared owners.
+    @inline(__always)
+    internal func setValueForCompact(_ value: [UInt8], primaryOwner: Attributes) -> Bool {
+        let newSlice = ByteSlice.fromArray(value)
+        guard valueSliceMaterialized() != newSlice else { return false }
+        valueSlice = newSlice
+        valueSlices = nil
+        valueSlicesCount = 0
+        valueBytes = nil
+        lowerValueSliceCache = nil
+        lowerTrimmedValueSliceCache = nil
+        notifyMutationOwners(keyChanged: false, skippingOwner: primaryOwner)
+        return true
     }
     
     /**
@@ -225,7 +247,7 @@ open class Attribute {
         if value.isEmpty {
             return
         }
-        let escapeMode = out.escapeMode()
+        let escapeLt = out.escapesLtInAttributes
         let encoder = out.encoder()
         let encoderIsAscii = encoder == .ascii
         var needsEscape = false
@@ -243,7 +265,7 @@ open class Attribute {
                     needsEscape = true
                     return
                 }
-                if escapeMode == .xhtml && b == TokeniserStateVars.lessThanByte {
+                if escapeLt && b == TokeniserStateVars.lessThanByte {
                     needsEscape = true
                     return
                 }
@@ -267,7 +289,7 @@ open class Attribute {
         if value.isEmpty {
             return
         }
-        let escapeMode = out.escapeMode()
+        let escapeLt = out.escapesLtInAttributes
         let encoder = out.encoder()
         let encoderIsAscii = encoder == .ascii
         var needsEscape = false
@@ -285,7 +307,7 @@ open class Attribute {
                     needsEscape = true
                     return
                 }
-                if escapeMode == .xhtml && b == TokeniserStateVars.lessThanByte {
+                if escapeLt && b == TokeniserStateVars.lessThanByte {
                     needsEscape = true
                     return
                 }

@@ -8,6 +8,7 @@
 import Foundation
 
 public class TreeBuilder {
+    static let maximumOpenElementCount = 512
     public var reader: CharacterReader
     var tokeniser: Tokeniser
     public var doc: Document // current doc we are building into
@@ -44,18 +45,23 @@ public class TreeBuilder {
     @inline(__always)
     func beginBulkAppend() {
         isBulkBuilding = true
+        doc.isBulkBuilding = true
     }
     
     @inline(__always)
     func endBulkAppend() {
         isBulkBuilding = false
+        doc.isBulkBuilding = false
     }
     
     public func initialiseParse(_ input: [UInt8], _ baseUri: [UInt8], _ errors: ParseErrorList, _ settings: ParseSettings) {
-        doc = Document(baseUri)
+        let trimmedBaseUri = baseUri.isEmpty ? baseUri : baseUri.trim()
+        doc = Document(trimmedBaseUri)
+        doc.isBulkBuilding = isBulkBuilding
+        doc.fragmentParseSettings = settings
         tracksSourceRanges = settings.tracksSourceRanges()
         if tracksSourceRanges {
-            doc.sourceBuffer = SourceBuffer(input)
+            doc.sourceBuffer = SourceBuffer(input, parsedAsXml: self is XmlTreeBuilder)
         } else {
             doc.sourceBuffer = nil
         }
@@ -71,18 +77,22 @@ public class TreeBuilder {
         self.errors = errors
         tracksErrors = errors.getMaxSize() > 0
         tokeniser = Tokeniser(reader, tracksErrors ? errors : nil, settings,
+                              isXmlParser: self is XmlTreeBuilder,
                               normalizesHtmlNumericReferences: !(self is XmlTreeBuilder))
         stack = Array<Element>()
-        self.baseUri = baseUri
+        self.baseUri = trimmedBaseUri
         pendingAttributeElements.removeAll(keepingCapacity: true)
     }
 
     public func initialiseParse(_ input: UnsafeBufferPointer<UInt8>, owner: AnyObject?, _ baseUri: [UInt8], _ errors: ParseErrorList, _ settings: ParseSettings) {
-        doc = Document(baseUri)
+        let trimmedBaseUri = baseUri.isEmpty ? baseUri : baseUri.trim()
+        doc = Document(trimmedBaseUri)
+        doc.isBulkBuilding = isBulkBuilding
+        doc.fragmentParseSettings = settings
         tracksSourceRanges = settings.tracksSourceRanges()
         if tracksSourceRanges {
             let copied = Array(input)
-            doc.sourceBuffer = SourceBuffer(copied)
+            doc.sourceBuffer = SourceBuffer(copied, parsedAsXml: self is XmlTreeBuilder)
             reader = CharacterReader(copied)
         } else {
             doc.sourceBuffer = nil
@@ -93,29 +103,31 @@ public class TreeBuilder {
         self.errors = errors
         tracksErrors = errors.getMaxSize() > 0
         tokeniser = Tokeniser(reader, tracksErrors ? errors : nil, settings,
+                              isXmlParser: self is XmlTreeBuilder,
                               normalizesHtmlNumericReferences: !(self is XmlTreeBuilder))
         stack = Array<Element>()
-        self.baseUri = baseUri
+        self.baseUri = trimmedBaseUri
         pendingAttributeElements.removeAll(keepingCapacity: true)
     }
     
     func parse(_ input: [UInt8], _ baseUri: [UInt8],
                _ errors: ParseErrorList,
                _ settings: ParseSettings) throws -> Document {
-        // Associate builder for node-level checks
-        doc.treeBuilder = self
-        
         // Suppress per-append index invalidation; rebuild once at end
         beginBulkAppend()
-        defer { endBulkAppend() }
+        defer {
+            endBulkAppend()
+            pendingAttributeElements.removeAll(keepingCapacity: true)
+        }
         
         initialiseParse(input, baseUri, errors, settings)
+        // Skip the stream signature without shifting offsets in the original source.
+        reader.matchConsume([0xEF, 0xBB, 0xBF])
         try runParser()
         if !tracksSourceRanges, !pendingAttributeElements.isEmpty {
             for element in pendingAttributeElements {
                 element.attributes?.ensureMaterialized()
             }
-            pendingAttributeElements.removeAll(keepingCapacity: true)
         }
         return doc
     }
@@ -123,17 +135,20 @@ public class TreeBuilder {
     func parse(_ input: UnsafeBufferPointer<UInt8>, owner: AnyObject?, _ baseUri: [UInt8],
                _ errors: ParseErrorList,
                _ settings: ParseSettings) throws -> Document {
-        doc.treeBuilder = self
         beginBulkAppend()
-        defer { endBulkAppend() }
+        defer {
+            endBulkAppend()
+            pendingAttributeElements.removeAll(keepingCapacity: true)
+        }
 
         initialiseParse(input, owner: owner, baseUri, errors, settings)
+        // Skip the stream signature without shifting offsets in the original source.
+        reader.matchConsume([0xEF, 0xBB, 0xBF])
         try runParser()
         if !tracksSourceRanges, !pendingAttributeElements.isEmpty {
             for element in pendingAttributeElements {
                 element.attributes?.ensureMaterialized()
             }
-            pendingAttributeElements.removeAll(keepingCapacity: true)
         }
         return doc
     }
@@ -216,5 +231,18 @@ public class TreeBuilder {
     @inline(__always)
     public func currentElement() -> Element? {
         return stack.last
+    }
+
+    func parsedOpenElementCount() -> Int {
+        stack.count
+    }
+
+    func ensureCanOpenElement() throws {
+        guard parsedOpenElementCount() < Self.maximumOpenElementCount else {
+            throw Exception.Error(
+                type: .IllegalArgumentException,
+                Message: "HTML/XML parser cannot open more than \(Self.maximumOpenElementCount) elements"
+            )
+        }
     }
 }

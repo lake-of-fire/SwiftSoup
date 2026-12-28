@@ -10,7 +10,7 @@ extension HtmlTreeBuilder {
         // HTML ignores the self-closing flag on non-void template elements.
         start._selfClosing = false
         try insert(start)
-        insertMarkerToFormattingElements()
+        try insertMarkerToFormattingElements()
         framesetOk(false)
         templateModes.append(.InTemplate)
         transition(.InTemplate)

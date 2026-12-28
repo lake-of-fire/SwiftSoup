@@ -13,11 +13,16 @@ internal final class SourceBuffer {
     let bytes: [UInt8]
     @usableFromInline
     let storage: ByteStorage
+    // A moved node keeps its original source, even when its new owner uses a
+    // different parsing syntax. Validate reuse against this immutable provenance.
+    @usableFromInline
+    let parsedAsXml: Bool
     
     @usableFromInline
-    init(_ bytes: [UInt8]) {
+    init(_ bytes: [UInt8], parsedAsXml: Bool) {
         self.bytes = bytes
         self.storage = ByteStorage(array: bytes)
+        self.parsedAsXml = parsedAsXml
     }
 }
 
@@ -33,9 +38,29 @@ open class Document: Element {
     
     @usableFromInline
     internal var parsedAsXml: Bool = false
+    /// True while a parser is bulk-appending directly into this document.
+    @usableFromInline
+    internal var isBulkBuilding: Bool = false
+    internal var fragmentParseSettings: ParseSettings = .htmlDefault
     
     @usableFromInline
     internal var dirtySourceRoots: [ObjectIdentifier: Weak<Node>] = [:]
+    private var dirtySourceRootsCleanupThreshold: Int = 64
+    private let shellCacheLock = Mutex()
+    private weak var cachedHeadElement: Element? = nil
+    private var isHeadCacheValid: Bool = false
+    private weak var cachedBodyElement: Element? = nil
+    private var isBodyCacheValid: Bool = false
+
+    @inline(__always)
+    internal func invalidateShellElementCache() {
+        shellCacheLock.lock()
+        isHeadCacheValid = false
+        cachedHeadElement = nil
+        isBodyCacheValid = false
+        cachedBodyElement = nil
+        shellCacheLock.unlock()
+    }
 
 
 
@@ -75,13 +100,13 @@ open class Document: Element {
         let body = Element(bodyTag, baseUri, skipChildReserve: true)
 
         html.childNodes = [head, body]
-        head.parentNode = html
+        head.setParentNodeBulk(html)
         head.setSiblingIndex(0)
-        body.parentNode = html
+        body.setParentNodeBulk(html)
         body.setSiblingIndex(1)
 
         doc.childNodes = [html]
-        html.parentNode = doc
+        html.setParentNodeBulk(doc)
         html.setSiblingIndex(0)
         
         return doc
@@ -101,6 +126,21 @@ open class Document: Element {
      - returns: `head`
      */
     public func head() -> Element? {
+        if !isBulkBuilding {
+            shellCacheLock.lock()
+            if isHeadCacheValid {
+                let cached = cachedHeadElement
+                shellCacheLock.unlock()
+                return cached
+            }
+            shellCacheLock.unlock()
+            let found = findFirstElementByTagName(UTF8Arrays.head, self)
+            shellCacheLock.lock()
+            cachedHeadElement = found
+            isHeadCacheValid = true
+            shellCacheLock.unlock()
+            return found
+        }
         return findFirstElementByTagName(UTF8Arrays.head, self)
     }
 
@@ -109,6 +149,21 @@ open class Document: Element {
      - returns: `body`
      */
     public func body() -> Element? {
+        if !isBulkBuilding {
+            shellCacheLock.lock()
+            if isBodyCacheValid {
+                let cached = cachedBodyElement
+                shellCacheLock.unlock()
+                return cached
+            }
+            shellCacheLock.unlock()
+            let found = findFirstElementByTagName(UTF8Arrays.body, self)
+            shellCacheLock.lock()
+            cachedBodyElement = found
+            isBodyCacheValid = true
+            shellCacheLock.unlock()
+            return found
+        }
         return findFirstElementByTagName(UTF8Arrays.body, self)
     }
 
@@ -118,7 +173,7 @@ open class Document: Element {
      */
     public func title()throws->String {
         // title is a preserve whitespace tag (for document output), but normalised here
-        let titleEl: Element? = try getElementsByTag("title").first()
+        let titleEl = try htmlTitleElement()
         return titleEl != nil ? try StringUtil.normaliseWhitespace(titleEl!.text()).trim() : ""
     }
 
@@ -128,11 +183,18 @@ open class Document: Element {
      - parameter title: string to set as title
      */
     public func title(_ title: String)throws {
-        let titleEl: Element? = try getElementsByTag("title").first()
+        let titleEl = try htmlTitleElement()
         if (titleEl == nil) { // add to head
             try head()?.appendElement("title").text(title)
         } else {
             try titleEl?.text(title)
+        }
+    }
+
+    /// Find the first HTML title in document order, excluding foreign namesakes.
+    private func htmlTitleElement() throws -> Element? {
+        try getElementsByTag(UTF8Arrays.title).array().first {
+            $0.namespace() == .html && $0.tagNameNormal() == "title"
         }
     }
 
@@ -142,11 +204,7 @@ open class Document: Element {
      - returns: new element
      */
     public func createElement(_ tagName: String) throws -> Element {
-        let el = try Element(Tag.valueOf(tagName.utf8Array, ParseSettings.preserveCase), self.getBaseUriUTF8())
-        if let treeBuilder {
-            el.treeBuilder = treeBuilder
-        }
-        return el
+        return try Element(Tag.valueOf(tagName.utf8Array, ParseSettings.preserveCase), self.getBaseUriUTF8())
     }
 
     /**
@@ -185,27 +243,37 @@ open class Document: Element {
 
     // does not recurse.
     private func normaliseTextNodes(_ element: Element) throws {
-        var toMove: Array<Node> =  Array<Node>()
+        var toMove: [Node] = []
         for node: Node in element.childNodes {
-            if let tn = (node as? TextNode) {
-                if (!tn.isBlank()) {
+            if let tn = (node as? TextNode), !tn.isBlank() {
                 toMove.append(tn)
-                }
             }
         }
-
-        for i in (0..<toMove.count).reversed() {
-            let node: Node = toMove[i]
-            try element.removeChild(node)
-            try body()?.prependChild(TextNode(UTF8Arrays.whitespace, []))
-            try body()?.prependChild(node)
+        guard !toMove.isEmpty else { return }
+        guard let bodyEl = body() else {
+            for node in toMove.reversed() {
+                try element.removeChild(node)
+            }
+            return
         }
+        var prependBatch: [Node] = []
+        prependBatch.reserveCapacity(toMove.count * 2)
+        for node in toMove {
+            prependBatch.append(node)
+            prependBatch.append(TextNode(UTF8Arrays.whitespace, []))
+        }
+        try bodyEl.addChildren(0, prependBatch)
     }
 
     // merge multiple <head> or <body> contents into one, delete the remainder, and ensure they are owned by <html>
     private func normaliseStructure(_ tag: [UInt8], _ htmlEl: Element) throws {
-        let elements: Elements = try self.getElementsByTag(tag)
-        let master: Element? = elements.first() // will always be available as created above if not existent
+        // In HTML documents, same-named elements inside SVG/MathML are not
+        // duplicate document structure. XML documents retain name-based
+        // normalization because they do not use HTML namespaces.
+        let elements = Elements(try self.getElementsByTag(tag).array().filter {
+            parsedAsXml || $0.namespace() == .html
+        })
+        guard let master = elements.first() else { return }
         if (elements.size() > 1) { // dupes, move contents to master
             var toMove: Array<Node> = Array<Node>()
             for i in 1..<elements.size() {
@@ -216,29 +284,56 @@ open class Document: Element {
                 try dupe.remove()
             }
 
-            for dupe: Node in toMove {
-                try master?.appendChild(dupe)
+            if !toMove.isEmpty {
+                try master.addChildren(toMove)
             }
         }
         // ensure parented by <html>
-        if (!(master != nil && master!.parent() != nil && master!.parent()!.equals(htmlEl))) {
-            try htmlEl.appendChild(master!) // includes remove()
+        if !(master.parent()?.equals(htmlEl) ?? false) {
+            try htmlEl.appendChild(master) // includes remove()
         }
     }
 
     // fast method to get first by tag name, used for html, head, body finders
     private func findFirstElementByTagName(_ tag: [UInt8], _ node: Node) -> Element? {
-        if (node.nodeNameUTF8() == tag) {
-            return node as? Element
-        } else {
-            for child: Node in node.childNodes {
-                let found: Element? = findFirstElementByTagName(tag, child)
-                if (found != nil) {
-                    return found
+        if node.nodeNameUTF8() == tag {
+            if let element = node as? Element {
+                if parsedAsXml || element.namespace() == .html {
+                    return element
                 }
+            } else {
+                return nil
             }
         }
-        return nil
+        var pending: [ArraySlice<Node>]? = nil
+        var slice = node.childNodes[...]
+        while true {
+            while let current = slice.first {
+                slice.removeFirst()
+                if current.nodeNameUTF8() == tag {
+                    if let element = current as? Element {
+                        if parsedAsXml || element.namespace() == .html {
+                            return element
+                        }
+                    } else {
+                        // Preserve the recursive implementation: a matching non-element
+                        // node ends this branch instead of searching its children.
+                        continue
+                    }
+                }
+                let children = current.childNodes
+                if !children.isEmpty {
+                    if !slice.isEmpty {
+                        if pending == nil { pending = [slice] } else { pending!.append(slice) }
+                    }
+                    slice = children[...]
+                }
+            }
+            guard let next = pending?.popLast() else {
+                return nil
+            }
+            slice = next
+        }
     }
 
     @inline(__always)
@@ -572,15 +667,16 @@ open class Document: Element {
 				try s.remove()
 
             } else if (syntax == OutputSettings.Syntax.xml) {
-                let node: Node = getChildNodes()[0]
+                let node = getChildNodes().first
 
                 if let decl = (node as? XmlDeclaration) {
 
                     if (decl.name()=="xml") {
                         try decl.attr("encoding".utf8Array, charset().displayName().utf8Array)
 
-                        _ = try  decl.attr("version".utf8Array)
-                        try decl.attr("version".utf8Array, "1.0".utf8Array)
+                        if try decl.attr("version".utf8Array).isEmpty {
+                            try decl.attr("version".utf8Array, "1.0".utf8Array)
+                        }
                     } else {
                         try Validate.notNull(obj: baseUri)
                         let decl = XmlDeclaration("xml".utf8Array, baseUri!, false)
@@ -631,25 +727,37 @@ open class Document: Element {
         }
         let out = (_outputSettings.copy() as! OutputSettings).prettyPrint(pretty: false)
         var patches: [SourcePatch] = []
+        let sourceCount = sourceBuffer?.bytes.count ?? 0
 
-        let sourceRoots: [Node] = roots.isEmpty ? [self] : roots
-        var pending: [(node: Node, ancestorDirty: Bool)] = sourceRoots.map { ($0, false) }
-        while let (node, ancestorDirty) = pending.popLast() {
-            let nodeDirty = node.sourceRangeDirty
-            if nodeDirty && !ancestorDirty,
-               node.sourceRangeIsComplete,
-               let range = node.sourceRange,
-               range.isValid,
-               let source = sourceBuffer?.bytes,
-               range.end <= source.count,
-               let replacement = try? node.outerHtmlUTF8Internal(out, allowRawSource: false) {
-                patches.append(SourcePatch(range: range, replacement: replacement))
-                continue
+        func collect(_ startNode: Node) {
+            var stack: [(Node, Bool)] = [(startNode, false)]
+            while let (node, ancestorDirty) = stack.popLast() {
+                let nodeDirty = node.sourceRangeDirty
+                if nodeDirty && !ancestorDirty,
+                   node.sourceRangeIsComplete,
+                   let range = node.sourceRange,
+                   range.isValid,
+                   range.end <= sourceCount {
+                    if let replacement = try? node.outerHtmlUTF8Internal(out, allowRawSource: false) {
+                        patches.append(SourcePatch(range: range, replacement: replacement))
+                        continue
+                    }
+                }
+                let hasOwnRange = node.sourceRangeIsComplete && node.sourceRange != nil
+                let childAncestorDirty = ancestorDirty || (nodeDirty && hasOwnRange)
+                if node.hasChildNodes() {
+                    for child in node.childNodes.reversed() {
+                        stack.append((child, childAncestorDirty))
+                    }
+                }
             }
-            let hasOwnRange = node.sourceRangeIsComplete && node.sourceRange != nil
-            let childAncestorDirty = ancestorDirty || (nodeDirty && hasOwnRange)
-            for child in node.childNodes.reversed() {
-                pending.append((child, childAncestorDirty))
+        }
+
+        if roots.isEmpty {
+            collect(self)
+        } else {
+            for root in roots {
+                collect(root)
             }
         }
         if patches.count > 1 {
@@ -669,31 +777,27 @@ open class Document: Element {
 
         if node === self {
             dirtySourceRoots = [identifier: Weak(self)]
+            dirtySourceRootsCleanupThreshold = 64
             return
         }
 
-        var ancestor = node.parentNode
-        while let current = ancestor {
-            let ancestorIdentifier = ObjectIdentifier(current)
-            if let registered = dirtySourceRoots[ancestorIdentifier]?.value,
-               registered === current,
-               registered.sourceRangeDirty {
-                return
-            }
-            ancestor = current.parentNode
+        let selfIdentifier = ObjectIdentifier(self)
+        if let registeredSelf = dirtySourceRoots[selfIdentifier]?.value,
+           registeredSelf === self,
+           self.sourceRangeDirty {
+            return
         }
 
-        cleanupDirtySourceRoots()
-        let descendantIdentifiers = dirtySourceRoots.compactMap { entry -> ObjectIdentifier? in
-            let (identifier, weakNode) = entry
-            guard let existing = weakNode.value,
-                  node.isAncestor(of: existing) else {
-                return nil
-            }
-            return identifier
+        if let parent = node.parentNode,
+           let registeredParent = dirtySourceRoots[ObjectIdentifier(parent)]?.value,
+           registeredParent === parent,
+           registeredParent.sourceRangeDirty {
+            return
         }
-        for descendantIdentifier in descendantIdentifiers {
-            dirtySourceRoots.removeValue(forKey: descendantIdentifier)
+
+        if dirtySourceRoots.count >= dirtySourceRootsCleanupThreshold {
+            cleanupDirtySourceRoots()
+            dirtySourceRootsCleanupThreshold = max(64, dirtySourceRoots.count * 2)
         }
         dirtySourceRoots[identifier] = Weak(node)
     }
@@ -701,7 +805,52 @@ open class Document: Element {
     @usableFromInline
     internal func currentDirtySourceRoots() -> [Node] {
         cleanupDirtySourceRoots()
-        return dirtySourceRoots.values.compactMap(\.value)
+        let selfIdentifier = ObjectIdentifier(self)
+        if let registeredSelf = dirtySourceRoots[selfIdentifier]?.value,
+           registeredSelf === self {
+            dirtySourceRoots = [selfIdentifier: Weak(self)]
+            dirtySourceRootsCleanupThreshold = 64
+            return [self]
+        }
+        if dirtySourceRoots.count <= 1 {
+            return dirtySourceRoots.values.compactMap(\.value)
+        }
+        var hasRegisteredAncestor: [ObjectIdentifier: Bool] = [:]
+        hasRegisteredAncestor.reserveCapacity(dirtySourceRoots.count)
+        var pruned: [ObjectIdentifier: Weak<Node>] = [:]
+        pruned.reserveCapacity(dirtySourceRoots.count)
+        var result: [Node] = []
+        result.reserveCapacity(dirtySourceRoots.count)
+        var path: [ObjectIdentifier] = []
+        for (id, weakNode) in dirtySourceRoots {
+            guard let node = weakNode.value else { continue }
+            path.removeAll(keepingCapacity: true)
+            var covered = false
+            var current = node.parentNode
+            while let ancestor = current {
+                let ancestorId = ObjectIdentifier(ancestor)
+                if dirtySourceRoots[ancestorId] != nil {
+                    covered = true
+                    break
+                }
+                if let cached = hasRegisteredAncestor[ancestorId] {
+                    covered = cached
+                    break
+                }
+                path.append(ancestorId)
+                current = ancestor.parentNode
+            }
+            for visitedId in path {
+                hasRegisteredAncestor[visitedId] = covered
+            }
+            if !covered {
+                pruned[id] = weakNode
+                result.append(node)
+            }
+        }
+        dirtySourceRoots = pruned
+        dirtySourceRootsCleanupThreshold = max(64, pruned.count * 2)
+        return result
     }
 
     @usableFromInline
@@ -779,32 +928,38 @@ open class Document: Element {
 	}
 
     @inline(__always)
-	public override func copy(parent: Node?) -> Node {
+    public override func copy(parent: Node?) -> Node {
 		let clone = Document(_location)
 		return copy(clone: clone, parent: parent)
 	}
 
+    public override func copy(clone: Node) -> Node {
+        copyDocumentState(to: clone as! Document)
+        return super.copy(clone: clone)
+    }
+
     override func copyForDeepClone(parent: Node?) -> Node {
         let clone = Document(_location)
-        clone._outputSettings = _outputSettings.copy() as! OutputSettings
-        clone._quirksMode = _quirksMode
-        clone.updateMetaCharset = updateMetaCharset
-        clone.sourceBuffer = nil
-        clone.parsedAsXml = parsedAsXml
-        clone.dirtySourceRoots.removeAll(keepingCapacity: false)
+        copyDocumentState(to: clone)
         return copy(clone: clone, parent: parent, copyChildren: false, rebuildIndexes: false)
     }
 
     @inline(__always)
     public override func copy(clone: Node, parent: Node?) -> Node {
         let clone = clone as! Document
+        copyDocumentState(to: clone)
+        return super.copy(clone: clone, parent: parent)
+    }
+
+    private func copyDocumentState(to clone: Document) {
         clone._outputSettings = _outputSettings.copy() as! OutputSettings
         clone._quirksMode = _quirksMode
         clone.updateMetaCharset = updateMetaCharset
         clone.sourceBuffer = nil
         clone.parsedAsXml = parsedAsXml
+        clone.fragmentParseSettings = fragmentParseSettings
         clone.dirtySourceRoots.removeAll(keepingCapacity: false)
-        return super.copy(clone: clone, parent: parent)
+        clone.dirtySourceRootsCleanupThreshold = 64
     }
 
 }
@@ -816,35 +971,36 @@ public class OutputSettings: NSCopying {
     public enum Syntax {case html, xml}
 
     @usableFromInline
-    internal var _escapeMode: Entities.EscapeMode  = Entities.EscapeMode.base
+    internal var _escapeMode: Entities.EscapeMode?
     @usableFromInline
     internal var _encoder: String.Encoding = String.Encoding.utf8 // Charset.forName("UTF-8")
     private var _prettyPrint: Bool = true
     private var _outline: Bool = false
     private var _indentAmount: UInt  = 1
+    private var _maxPaddingWidth: Int = 30
     private var _syntax = Syntax.html
 
     public init() {}
+
+    internal var escapesLtInAttributes: Bool { _syntax == .xml || escapeMode() == .xhtml }
 
     /// Source slices preserve their original entity spelling. Only the default
     /// encoding/escape policy can reuse them without bypassing output settings.
     @usableFromInline
     internal func canReuseSource(parsedAsXml: Bool) -> Bool {
-        !_prettyPrint && _encoder == .utf8 && _escapeMode == .base
+        !_prettyPrint && _encoder == .utf8 && (_escapeMode == nil || (!parsedAsXml && _escapeMode == .base))
             && parsedAsXml == (_syntax == .xml)
     }
 
     /**
-     Get the document's current HTML escape mode: `e`, which provides a limited set of named HTML
-     entities and escapes other characters as numbered entities for maximum compatibility; or `d`,
-     which uses the complete set of HTML named entities.
-     
-     The default escape mode is `e`.
+     Get the document's escape mode. HTML defaults to the base set of named
+     entities. XML defaults to the XHTML set so generated markup does not
+     require an HTML entity DTD. An explicit escape mode takes precedence.
      - returns: the document's current escape mode
      */
     @inline(__always)
     public func escapeMode() -> Entities.EscapeMode {
-        return _escapeMode
+        return _escapeMode ?? (_syntax == .xml ? .xhtml : .base)
     }
 
     /**
@@ -985,14 +1141,36 @@ public class OutputSettings: NSCopying {
         return self
     }
 
+    /**
+     Get the current max padding width, used when pretty printing.
+     - returns: the current max padding width; `-1` means unlimited.
+     */
+    @inline(__always)
+    public func maxPaddingWidth() -> Int {
+        return _maxPaddingWidth
+    }
+
+    /**
+     Set the max padding width for pretty printing to prevent quadratic space amplification on deeply nested trees.
+     - parameter maxPaddingWidth: maximum number of indent spaces per line (default `30`, `-1` for unlimited).
+     - returns: this, for chaining
+     */
+    @discardableResult
+    @inline(__always)
+    public func maxPaddingWidth(maxPaddingWidth: Int) -> OutputSettings {
+        _maxPaddingWidth = maxPaddingWidth < 0 ? -1 : maxPaddingWidth
+        return self
+    }
+
     @inline(__always)
     public func copy(with zone: NSZone? = nil) -> Any {
         let clone: OutputSettings = OutputSettings()
         clone.charset(_encoder) // new charset and charset encoder
-        clone._escapeMode = _escapeMode//Entities.EscapeMode.valueOf(escapeMode.name())
+        clone._escapeMode = _escapeMode
         clone._prettyPrint = _prettyPrint
         clone._outline = _outline
         clone._indentAmount = _indentAmount
+        clone._maxPaddingWidth = _maxPaddingWidth
         clone._syntax = _syntax
         // indentAmount, prettyPrint are primitives so object.clone() will handle
         return clone

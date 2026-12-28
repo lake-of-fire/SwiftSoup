@@ -53,7 +53,6 @@ public class TokeniserStateVars {
     @usableFromInline static let lowerZByte: UInt8 = 0x7A
     @usableFromInline static let asciiUpperLimitByte: UInt8 = 0x80
     @usableFromInline static let asciiCaseDeltaByte: UInt8 = 0x20
-    @usableFromInline static let maxByte: UInt8 = 0xFF
     @usableFromInline static let lowerBByte: UInt8 = 0x62
     @usableFromInline static let lowerCByte: UInt8 = 0x63
     @usableFromInline static let lowerDByte: UInt8 = 0x64
@@ -181,7 +180,6 @@ enum TokeniserState: TokeniserStateProtocol {
     case BogusDoctype
     case CdataSection
 
-    private static let attrAmpersandQueryStringScanLimit: Int = 32
 
     @inlinable
     internal func read(_ t: Tokeniser, _ r: CharacterReader) throws {
@@ -225,7 +223,7 @@ enum TokeniserState: TokeniserStateProtocol {
                     break
                 }
                 let next = r.input[r.pos]
-                if next < TokeniserStateVars.asciiUpperLimitByte, TokeniserStateVars.isAsciiAlpha(next) {
+                if t.matchesTagStart(next) {
                     if try TokeniserState.readTagNameFromTagOpen(t, r, true) {
                         return
                     }
@@ -244,26 +242,13 @@ enum TokeniserState: TokeniserStateProtocol {
                         break
                     }
                     let endByte = r.currentByte()!
-                    if endByte < TokeniserStateVars.asciiUpperLimitByte {
-                        if TokeniserStateVars.isAsciiAlpha(endByte) {
-                            if try TokeniserState.readTagNameFromTagOpen(t, r, false) {
-                                return
-                            }
-                            return
-                        }
-                        if endByte == TokeniserStateVars.greaterThanByte {
-                            t.error(self)
-                            t.clearTagStart()
-                            t.advanceTransition(.Data)
-                        } else {
-                            t.error(self)
-                            t.clearTagStart()
-                            t.advanceTransition(.BogusComment)
-                        }
-                    } else if r.matchesLetter() {
-                        t.createTagPending(false)
-                        try TokeniserState.readTagName(.TagName, t, r)
+                    if t.matchesTagStart(endByte) {
+                        _ = try TokeniserState.readTagNameFromTagOpen(t, r, false)
                         return
+                    } else if endByte == TokeniserStateVars.greaterThanByte {
+                        t.error(self)
+                        t.clearTagStart()
+                        t.advanceTransition(.Data)
                     } else {
                         t.error(self)
                         t.clearTagStart()
@@ -272,11 +257,6 @@ enum TokeniserState: TokeniserStateProtocol {
                 case TokeniserStateVars.questionMarkByte: // "?"
                     t.advanceTransitionAscii(.BogusComment)
                 default:
-                    if next >= TokeniserStateVars.asciiUpperLimitByte, r.matchesLetter() {
-                        t.createTagPending(true)
-                        try TokeniserState.readTagName(.TagName, t, r)
-                        return
-                    }
                     t.error(self)
                     t.emit(UnicodeScalar.LessThan) // char that got us here
                     t.transition(.Data)
@@ -348,7 +328,8 @@ enum TokeniserState: TokeniserStateProtocol {
                 break
             default:
                 let dataStart = r.pos
-                let data = r.consumeToAnyOfTwoSlice(TokeniserStateVars.nullByte, TokeniserStateVars.maxByte)
+                // EOF is tracked by the reader bounds; 0xFF is still input.
+                let data = r.consumeToAnyOfOneSlice(TokeniserStateVars.nullByte)
                 t.emitRaw(data, start: dataStart, end: r.pos)
                 break
             }
@@ -363,7 +344,7 @@ enum TokeniserState: TokeniserStateProtocol {
                 break
             }
             let byte = r.currentByte()!
-            if byte < TokeniserStateVars.asciiUpperLimitByte, TokeniserStateVars.isAsciiAlpha(byte) {
+            if t.matchesTagStart(byte) {
                 if try TokeniserState.readTagNameFromTagOpen(t, r, true) {
                     return
                 }
@@ -378,11 +359,6 @@ enum TokeniserState: TokeniserStateProtocol {
             case TokeniserStateVars.questionMarkByte: // "?"
                 t.advanceTransitionAscii(.BogusComment)
             default:
-                if byte >= TokeniserStateVars.asciiUpperLimitByte, r.matchesLetter() {
-                    t.createTagPending(true)
-                    try TokeniserState.readTagName(.TagName, t, r)
-                    return
-                }
                 t.error(self)
                 t.clearTagStart()
                 t.emit(UnicodeScalar.LessThan) // char that got us here
@@ -397,26 +373,13 @@ enum TokeniserState: TokeniserStateProtocol {
                 t.transition(.Data)
             } else {
                 let byte = r.currentByte()!
-                if byte < TokeniserStateVars.asciiUpperLimitByte {
-                    if TokeniserStateVars.isAsciiAlpha(byte) {
-                        if try TokeniserState.readTagNameFromTagOpen(t, r, false) {
-                            return
-                        }
-                        return
-                    }
-                    if byte == TokeniserStateVars.greaterThanByte {
-                        t.error(self)
-                        t.clearTagStart()
-                        t.advanceTransition(.Data)
-                    } else {
-                        t.error(self)
-                        t.clearTagStart()
-                        t.advanceTransition(.BogusComment)
-                    }
-                } else if r.matchesLetter() {
-                    t.createTagPending(false)
-                    try TokeniserState.readTagName(.TagName, t, r)
+                if t.matchesTagStart(byte) {
+                    _ = try TokeniserState.readTagNameFromTagOpen(t, r, false)
                     return
+                } else if byte == TokeniserStateVars.greaterThanByte {
+                    t.error(self)
+                    t.clearTagStart()
+                    t.advanceTransition(.Data)
                 } else {
                     t.error(self)
                     t.clearTagStart()
@@ -438,7 +401,7 @@ enum TokeniserState: TokeniserStateProtocol {
                 } else if byte < TokeniserStateVars.asciiUpperLimitByte {
                     if TokeniserStateVars.isAsciiAlpha(byte),
                        let endTagName = t.appropriateEndTagName(),
-                       !r.containsAsciiCaseInsensitive(prefix: UTF8Arrays.endTagStart, suffix: endTagName) {
+                       !t.hasAppropriateEndTagAhead(endTagName) {
                         // diverge from spec: got a start tag, but there's no appropriate end tag (</title>), so rather than
                         // consuming to EOF break out here
                         t.tagPending = t.createTagPending(false).name(endTagName)
@@ -452,7 +415,7 @@ enum TokeniserState: TokeniserStateProtocol {
                     }
                 } else if r.matchesLetter(),
                           let endTagName = t.appropriateEndTagName(),
-                          !r.containsAsciiCaseInsensitive(prefix: UTF8Arrays.endTagStart, suffix: endTagName) {
+                          !t.hasAppropriateEndTagAhead(endTagName) {
                     // diverge from spec: got a start tag, but there's no appropriate end tag (</title>), so rather than
                     // consuming to EOF break out here
                     t.tagPending = t.createTagPending(false).name(endTagName)
@@ -977,10 +940,6 @@ enum TokeniserState: TokeniserStateProtocol {
                 break
             case TokeniserStateVars.ampersandByte: // "&"
                 r.advanceAscii()
-                if Self.isLikelyQueryStringAmpersand(r) {
-                    t.tagPending.appendAttributeValue(UnicodeScalar.Ampersand)
-                    break
-                }
                 if let ref = try t.consumeCharacterReference("\"", true) {
                     t.tagPending.appendAttributeValue(ref)
                 } else {
@@ -1022,10 +981,6 @@ enum TokeniserState: TokeniserStateProtocol {
                 break
             case TokeniserStateVars.ampersandByte: // "&"
                 r.advanceAscii()
-                if Self.isLikelyQueryStringAmpersand(r) {
-                    t.tagPending.appendAttributeValue(UnicodeScalar.Ampersand)
-                    break
-                }
                 if let ref = try t.consumeCharacterReference("'", true) {
                     t.tagPending.appendAttributeValue(ref)
                 } else {
@@ -1065,10 +1020,6 @@ enum TokeniserState: TokeniserStateProtocol {
                 break
             case TokeniserStateVars.ampersandByte: // "&"
                 r.advanceAscii()
-                if Self.isLikelyQueryStringAmpersand(r) {
-                    t.tagPending.appendAttributeValue(UnicodeScalar.Ampersand)
-                    break
-                }
                 if let ref = try t.consumeCharacterReference(">", true) {
                     t.tagPending.appendAttributeValue(ref)
                 } else {
@@ -2543,6 +2494,7 @@ enum TokeniserState: TokeniserStateProtocol {
         }
 
         if r.isEmpty() {
+            t.finaliseAttributeName()
             t.eofError(state)
             t.transition(.Data)
             return
@@ -2550,18 +2502,22 @@ enum TokeniserState: TokeniserStateProtocol {
         let byte = r.currentByte()!
         switch byte {
         case TokeniserStateVars.tabByte, TokeniserStateVars.newLineByte, TokeniserStateVars.carriageReturnByte, TokeniserStateVars.formFeedByte, TokeniserStateVars.spaceByte:
+            t.finaliseAttributeName()
             r.advanceAsciiWhitespace()
             t.transition(.AfterAttributeName)
             return
         case TokeniserStateVars.slashByte: // "/"
+            t.finaliseAttributeName()
             r.advanceAscii()
             t.transition(.SelfClosingStartTag)
             return
         case TokeniserStateVars.equalSignByte: // "="
+            t.finaliseAttributeName()
             r.advanceAscii()
             t.transition(.BeforeAttributeValue)
             return
         case TokeniserStateVars.greaterThanByte: // ">"
+            t.finaliseAttributeName()
             r.advanceAscii()
             try t.emitTagPending()
             t.transition(.Data)
@@ -2630,6 +2586,7 @@ enum TokeniserState: TokeniserStateProtocol {
                 return true
             case TokeniserStateVars.nullByte:
                 if afterName {
+                    try t.tagPending.newAttribute()
                     r.advanceAscii()
                     t.error(.AfterAttributeName)
                     t.tagPending.appendAttributeName(TokeniserStateVars.replacementChar)
@@ -2682,13 +2639,17 @@ enum TokeniserState: TokeniserStateProtocol {
             t.tagPending.appendAttributeName(name)
         }
         if r.isEmpty() {
+            t.finaliseAttributeName()
             t.eofError(.AttributeName)
             t.transition(.Data)
             return true
         }
 
+        var afterWhitespace = false
         var byte = r.currentByte()!
         if byte == TokeniserStateVars.tabByte || byte == TokeniserStateVars.newLineByte || byte == TokeniserStateVars.carriageReturnByte || byte == TokeniserStateVars.formFeedByte || byte == TokeniserStateVars.spaceByte {
+            t.finaliseAttributeName()
+            afterWhitespace = true
             r.advanceAsciiWhitespace()
             if r.isEmpty() {
                 t.eofError(.AfterAttributeName)
@@ -2700,24 +2661,29 @@ enum TokeniserState: TokeniserStateProtocol {
 
         switch byte {
         case TokeniserStateVars.equalSignByte: // "="
+            t.finaliseAttributeName()
             r.advanceAscii()
             return try consumeAttributeValueFast(t, r)
         case TokeniserStateVars.slashByte: // "/"
+            t.finaliseAttributeName()
             r.advanceAscii()
             t.transition(.SelfClosingStartTag)
             return true
         case TokeniserStateVars.greaterThanByte: // ">"
+            t.finaliseAttributeName()
             r.advanceAscii()
             try t.emitTagPending()
             t.transition(.Data)
             return true
         case TokeniserStateVars.nullByte:
+            if afterWhitespace { try t.tagPending.newAttribute() }
             r.advanceAscii()
             t.error(.AttributeName)
             t.tagPending.appendAttributeName(TokeniserStateVars.replacementChar)
             t.transition(.AttributeName)
             return true
         case TokeniserStateVars.quoteByte, TokeniserStateVars.apostropheByte, TokeniserStateVars.lessThanByte:
+            if afterWhitespace { try t.tagPending.newAttribute() }
             r.advanceAscii()
             t.error(.AttributeName)
             t.tagPending.appendAttributeNameByte(byte)
@@ -2803,10 +2769,6 @@ enum TokeniserState: TokeniserStateProtocol {
             switch byte {
             case TokeniserStateVars.ampersandByte: // "&"
                 r.advanceAscii()
-                if Self.isLikelyQueryStringAmpersand(r) {
-                    t.tagPending.appendAttributeValue(UnicodeScalar.Ampersand)
-                    continue
-                }
                 let allowed: UnicodeScalar = (quote == TokeniserStateVars.quoteByte) ? "\"" : "'"
                 if let ref = try t.consumeCharacterReference(allowed, true) {
                     t.tagPending.appendAttributeValue(ref)
@@ -2847,10 +2809,6 @@ enum TokeniserState: TokeniserStateProtocol {
                 return false
             case TokeniserStateVars.ampersandByte: // "&"
                 r.advanceAscii()
-                if Self.isLikelyQueryStringAmpersand(r) {
-                    t.tagPending.appendAttributeValue(UnicodeScalar.Ampersand)
-                    continue
-                }
                 if let ref = try t.consumeCharacterReference(">", true) {
                     t.tagPending.appendAttributeValue(ref)
                 } else {
@@ -2886,43 +2844,6 @@ enum TokeniserState: TokeniserStateProtocol {
         }
     }
 
-    /// Fast path for attribute values that look like query strings (e.g., "a=1&b=2").
-    @inline(__always)
-    private static func isLikelyQueryStringAmpersand(_ r: CharacterReader) -> Bool {
-        let start = r.pos
-        if start >= r.end { return false }
-        let input = r.input
-        var i = start
-        let scanLimit = min(r.end, start + Self.attrAmpersandQueryStringScanLimit)
-        while i < scanLimit {
-            let byte = input[i]
-            switch byte {
-            case TokeniserStateVars.equalSignByte:
-                return true
-            case TokeniserStateVars.semicolonByte:
-                return false
-            case TokeniserStateVars.ampersandByte:
-                return true
-            case TokeniserStateVars.quoteByte,
-                 TokeniserStateVars.apostropheByte,
-                 TokeniserStateVars.lessThanByte,
-                 TokeniserStateVars.greaterThanByte,
-                 TokeniserStateVars.backtickByte,
-                 TokeniserStateVars.nullByte,
-                 TokeniserStateVars.tabByte,
-                 TokeniserStateVars.newLineByte,
-                 TokeniserStateVars.carriageReturnByte,
-                 TokeniserStateVars.formFeedByte,
-                 TokeniserStateVars.spaceByte:
-                return false
-            default:
-                break
-            }
-            i &+= 1
-        }
-        return false
-    }
-
     @inline(__always)
     private static func handleAfterQuotedValueFast(_ t: Tokeniser, _ r: CharacterReader) throws -> Bool {
         if r.isEmpty() {
@@ -2956,13 +2877,6 @@ enum TokeniserState: TokeniserStateProtocol {
             t.emit(UnicodeScalar.Ampersand)
             t.transition(advance)
             return
-        }
-        if let b = t.currentByte(), b != TokeniserStateVars.hashByte {
-            if isLikelyQueryStringAmpersand(t.readerRef) {
-                t.emit(UnicodeScalar.Ampersand)
-                t.transition(advance)
-                return
-            }
         }
         if let entity = t.consumeBasicNamedEntityIfPresent() {
             t.emit(entity)

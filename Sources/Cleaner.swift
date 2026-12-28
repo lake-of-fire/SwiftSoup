@@ -42,7 +42,9 @@ open class Cleaner {
 	}
 
     /// Determines if the input document is valid, against the whitelist. It is considered valid if all the tags and attributes
-    /// in the input HTML are allowed by the whitelist.
+    /// in the configured sections are allowed by their whitelists. The body is checked;
+    /// the head is checked only when a head whitelist was supplied. Missing sections
+    /// have no nodes to validate, matching the sections processed by ``clean(_:)``.
     ///
     /// This method can be used as a validator for user input forms. An invalid document will still be cleaned successfully
     /// using the ``clean(_:)`` document. If using as a validator, it is recommended to still clean the document
@@ -51,7 +53,13 @@ open class Cleaner {
     /// - Returns: true if no tags or attributes need to be removed; false if they do
 	public func isValid(_ dirtyDocument: Document) throws -> Bool {
         let clean = Document.createShell(dirtyDocument.getBaseUri())
-        let numDiscarded = try copySafeNodes(dirtyDocument.body()!, clean.body()!, whitelist: bodyWhitelist)
+        var numDiscarded = 0
+        if let headWhitelist, let source = dirtyDocument.head(), let destination = clean.head() {
+            numDiscarded += try copySafeNodes(source, destination, whitelist: headWhitelist)
+        }
+        if let source = dirtyDocument.body(), let destination = clean.body() {
+            numDiscarded += try copySafeNodes(source, destination, whitelist: bodyWhitelist)
+        }
         return numDiscarded == 0
 	}
 
@@ -78,12 +86,20 @@ extension Cleaner {
             self.whitelist = whitelist
 		}
 
+		@inline(__always)
+		private func appendDirect(_ child: Node, to parent: Element?) {
+			guard let parent else { return }
+			parent.childNodes.append(child)
+			child.setSiblingIndex(parent.childNodes.count - 1)
+			child.setParentNodeBulk(parent)
+		}
+
 		public func head(_ source: Node, _ depth: Int) throws {
 			if let sourceEl = source as? Element {
 				if whitelist.isSafeTag(sourceEl.tagNameUTF8()) { // safe, clone and copy safe attrs
 					let meta = try createSafeElement(sourceEl)
 					let destChild = meta.el
-					try destination?.appendChild(destChild)
+					appendDirect(destChild, to: destination)
 
 					numDiscarded += meta.numAttribsDiscarded
 					destination = destChild
@@ -92,11 +108,11 @@ extension Cleaner {
 				}
 			} else if let sourceText = source as? TextNode {
                 let destText = TextNode(sourceText.getWholeTextUTF8(), source.getBaseUriUTF8())
-                try destination?.appendChild(destText)
+                appendDirect(destText, to: destination)
 			} else if let sourceData = source as? DataNode {
 				if sourceData.parent() != nil && whitelist.isSafeTag(sourceData.parent()!.nodeNameUTF8()) {
 					let destData =  DataNode(sourceData.getWholeDataUTF8(), source.getBaseUriUTF8())
-					try destination?.appendChild(destData)
+					appendDirect(destData, to: destination)
                 } else {
                     numDiscarded += 1
                 }
@@ -132,9 +148,6 @@ extension Cleaner {
             destAttrs.addAll(incoming: enforcedAttrs)
 
             let dest = try Element(Tag.valueOf(sourceTag.utf8Array), sourceEl.getBaseUriUTF8(), destAttrs)
-            if let treeBuilder = sourceEl.treeBuilder {
-                dest.treeBuilder = treeBuilder
-            }
             return ElementMeta(dest, numDiscarded)
         }
 	}

@@ -123,11 +123,23 @@ public class DocumentType: Node {
             }
         }
 
+        let keyword = attributes?.valueSliceCaseSensitive(DocumentType.PUB_SYS_KEY)?.toArray() ?? []
+        let isPublic = keyword.equalsIgnoreCase(string: DocumentType.PUBLIC_KEY)
+        let isSystem = keyword.equalsIgnoreCase(string: DocumentType.SYSTEM_KEY)
+
+        // PUBLIC requires its first literal even when it is empty; otherwise
+        // the system identifier is reparsed as the public identifier.
         if let publicIdentifier {
             appendQuotedIdentifier(publicIdentifier, to: accum)
+        } else if isPublic {
+            appendQuotedIdentifier(.empty, to: accum)
         }
+        // XML PUBLIC declarations also require a system literal. HTML permits
+        // it to be absent. Preserve explicit empty and whitespace literals.
         if let systemIdentifier {
             appendQuotedIdentifier(systemIdentifier, to: accum)
+        } else if isSystem || (isPublic && out.syntax() == .xml) {
+            appendQuotedIdentifier(.empty, to: accum)
         }
 
         accum.append(">")
@@ -145,8 +157,8 @@ public class DocumentType: Node {
         // decode character references. Choose a delimiter absent from the value.
         // Manually constructed values containing both delimiters retain the
         // existing double-quoted fallback; neither delimiter can encode them.
-        let quote = identifier.contains(UInt8(ascii: "\""))
-            && !identifier.contains(UInt8(ascii: "'")) ? "'" : "\""
+        let quote: UInt8 = identifier.contains(UInt8(ascii: "\""))
+            && !identifier.contains(UInt8(ascii: "'")) ? UInt8(ascii: "'") : UInt8(ascii: "\"")
         accum.append(" ").append(quote).append(identifier).append(quote)
     }
 

@@ -12,7 +12,8 @@ import Foundation
  form to easily be submitted.
  */
 public class FormElement: Element {
-    private let _elements: Elements = Elements()
+    private var _elements: Elements = Elements()
+    private var manualIndices: Set<Int> = []
 
     /**
      Create a new, standalone form element.
@@ -53,7 +54,69 @@ public class FormElement: Element {
      - returns: form controls associated with this element.
      */
     public func elements() -> Elements {
-        return _elements
+        // Keep parser associations (including fostered controls) as the
+        // fallback when a form attribute is removed. Manual additions are
+        // independent of markup and may intentionally contain duplicates.
+        let explicit = explicitlyOwnedControls()
+        let associated = _elements.array()
+        if explicit.isEmpty && !associated.contains(where: { $0.hasAttr(UTF8Arrays.form) }) {
+            return _elements
+        }
+
+        var controls = explicit
+        var manual: [Element] = []
+        for (index, control) in associated.enumerated() {
+            if manualIndices.contains(index) {
+                manual.append(control)
+            } else if !control.hasAttr(UTF8Arrays.form) {
+                controls.append(control)
+            }
+        }
+        // Merge controls from inside and outside the form in current tree order.
+        let paths = controls.map { control -> (element: Element, path: [Int]) in
+            var path: [Int] = []
+            var node: Node? = control
+            while let current = node {
+                path.append(current.siblingIndex)
+                node = current.parentNode
+            }
+            return (control, path)
+        }
+        let ordered = paths.sorted {
+            $0.path.reversed().lexicographicallyPrecedes($1.path.reversed())
+        }
+        return Elements(ordered.map { $0.element } + manual)
+    }
+
+    // Resolve against the current tree so forward references, ID changes,
+    // and DOM replacements work without retaining controls in other subtrees.
+    private func explicitlyOwnedControls() -> [Element] {
+        guard tagNameNormalUTF8() == UTF8Arrays.form, namespace() == .html,
+              let id = attrSlice(UTF8Arrays.id), !id.isEmpty,
+              let root = textMutationRoot() as? Element else { return [] }
+
+        func outsideTemplate(_ element: Element) -> Bool {
+            var ancestor = element.parent()
+            while let parent = ancestor {
+                if parent.namespace() == .html && parent.tagNameNormal() == "template" { return false }
+                ancestor = parent.parent()
+            }
+            return true
+        }
+
+        // The first element with this exact ID must be this form. Attribute
+        // value queries fold case and trim, so verify the original bytes too.
+        guard root.getElementsById(id.toArray()).first(where: outsideTemplate) === self,
+              let candidates = try? root.getElementsByAttributeValue("form", String(decoding: id, as: UTF8.self))
+        else { return [] }
+        return candidates.filter {
+            $0.namespace() == .html && $0.tag().isFormListed()
+                && $0.attrSlice(UTF8Arrays.form) == id && outsideTemplate($0)
+        }
+    }
+
+    internal func addParsedControl(_ element: Element) {
+        _elements.add(element)
     }
 
     /**
@@ -63,8 +126,24 @@ public class FormElement: Element {
      */
     @discardableResult
     public func addElement(_ element: Element) -> FormElement {
+        manualIndices.insert(_elements.size())
         _elements.add(element)
         return self
+    }
+
+    /// Releases this form's strong reference to its associated controls during
+    /// iterative teardown so `isKnownUniquelyReferenced` sees controls owned
+    /// only by the dying document. Returns the drained controls when this form
+    /// was the sole owner of `_elements` so already-popped controls can still
+    /// be torn down iteratively; leaves any externally retained `Elements`
+    /// instance untouched.
+    internal func takeAssociatedElementsForTeardown() -> [Element] {
+        guard !_elements.isEmpty() else { return [] }
+        var elements = _elements
+        _elements = Elements()
+        manualIndices.removeAll(keepingCapacity: false)
+        guard isKnownUniquelyReferenced(&elements) else { return [] }
+        return elements.array()
     }
 
 	//todo:
@@ -140,9 +219,6 @@ public class FormElement: Element {
 
     override func copyForDeepClone(parent: Node?) -> Node {
         let clone = FormElement(_tag, baseUri!, skipChildReserve: true)
-        for att in _elements.array() {
-            clone._elements.add(att)
-        }
         return copy(
             clone: clone,
             parent: parent,
@@ -151,8 +227,50 @@ public class FormElement: Element {
             suppressQueryIndexDirty: true
         )
     }
+    /// Resolve associations only after the whole structural clone exists. A
+    /// control may precede its form, follow it, or occur outside its subtree.
+    /// Trees without forms never allocate this mapping or perform this pass.
+    internal static func rebindClonedControlAssociations(
+        _ formCopies: [(FormElement, FormElement)],
+        clonedParents: [(Node, Node)]
+    ) {
+        var associatedIDs: Set<ObjectIdentifier> = []
+        for (original, _) in formCopies {
+            for control in original._elements.array() {
+                associatedIDs.insert(ObjectIdentifier(control))
+            }
+        }
+        var controls: [ObjectIdentifier: Element] = [:]
+        controls.reserveCapacity(associatedIDs.count)
+        func record(_ original: Node, _ clone: Node) {
+            let id = ObjectIdentifier(original)
+            if associatedIDs.contains(id), let element = clone as? Element {
+                controls[id] = element
+            }
+        }
+        if !associatedIDs.isEmpty {
+            // The clone queue retains each non-leaf parent and the root. Its
+            // completed child arrays also provide every leaf's identity pair.
+            for (original, clone) in clonedParents {
+                record(original, clone)
+                for (child, childClone) in zip(original.childNodes, clone.childNodes) {
+                    record(child, childClone)
+                }
+            }
+        }
+        for (original, clone) in formCopies {
+            // Preserve explicit order/duplicates and references outside the
+            // copied tree; remap only controls that were structurally cloned.
+            clone.manualIndices = original.manualIndices
+            clone._elements = Elements(original._elements.array().map {
+                controls[ObjectIdentifier($0)] ?? $0
+            })
+        }
+    }
+
 	public override func copy(clone: Node, parent: Node?) -> Node {
 		let clone = clone as! FormElement
+		clone.manualIndices = manualIndices
 		for att in _elements.array() {
 			clone._elements.add(att)
 		}

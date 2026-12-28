@@ -78,6 +78,16 @@ let document: Document = try SwiftSoup.parse(html)
 print(try document.title()) // Output: Example
 ```
 
+### Parser depth limit
+
+HTML and XML parsers allow up to 512 elements to be open at once. Implied HTML elements such as `html` and
+`body` count toward that limit. The HTML parser also allows up to 512 active formatting entries, including
+scope markers. Exceeding either limit throws `Exception.Error` with type `.IllegalArgumentException`.
+
+The limits apply when parsing documents or fragments, including markup passed to cleaning and DOM editing methods.
+If parsing fails during `Element.html(_:)`, the element keeps its children and the containing form keeps its controls.
+Collection edits process one element at a time. Input size and the total number of DOM nodes have no cap under this policy.
+
 ---
 ### Automatic Format Detection
 
@@ -244,7 +254,7 @@ print(cleanHtml) // Output: <p style="color:red">Styled text</p>
 - `[*]` selects elements that have any attribute. e.g. `p[*]` finds paragraphs with at least one attribute, and `p:not([*])` finds those with no attributes.
 - `ns|tag`: find elements by tag in a namespace prefix, e.g. `dc|name` finds `<dc:name>` elements
 - `*|tag`: find elements by tag in any namespace prefix, e.g. `*|name` finds `<dc:name>` and `<name>` elements
-- `:empty`: selects elements that have no children (ignoring blank text nodes, comments, etc.); e.g. `li:empty`
+- `:empty`: selects elements that have no children (ignoring zero-length text nodes, comments, etc.; whitespace-only text still counts as content); e.g. `li:empty`
 
 #### Selector combinations
 

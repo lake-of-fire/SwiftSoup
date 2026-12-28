@@ -176,6 +176,18 @@ public class Parser {
         return try treeBuilder.parseFragment(fragmentHtml, context, baseUri, ParseErrorList.noTracking(), treeBuilder.defaultSettings())
     }
     
+    /// Parse markup for a DOM edit using the destination document's input syntax
+    /// and settings, independently of its current serialization settings.
+    internal static func parseMutationFragment(_ markup: [UInt8], _ context: Element?, _ baseUri: [UInt8]) throws -> [Node] {
+        guard let document = context?.ownerDocument() else {
+            return try parseFragment(markup, context, baseUri)
+        }
+        if document.parsedAsXml {
+            return try XmlTreeBuilder().parseFragment(markup, baseUri, ParseErrorList.noTracking(), document.fragmentParseSettings)
+        }
+        return try HtmlTreeBuilder().parseFragment(markup, context, baseUri, ParseErrorList.noTracking(), document.fragmentParseSettings)
+    }
+
     public static func parseFragment(_ fragmentHtml: String, _ context: Element?, _ baseUri: [UInt8]) throws -> Array<Node> {
         return try parseFragment(fragmentHtml.utf8Array, context, baseUri)
     }
@@ -213,8 +225,7 @@ public class Parser {
                 body.childNodes.reserveCapacity(nodeList.count)
                 var i = 0
                 for node in nodeList {
-                    node.parentNode = body
-                    node.treeBuilder = body.treeBuilder
+                    node.setParentNodeBulk(body)
                     node.setSiblingIndex(i)
                     body.childNodes.append(node)
                     i &+= 1

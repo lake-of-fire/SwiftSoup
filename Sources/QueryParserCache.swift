@@ -52,7 +52,7 @@ public extension QueryParser {
     /// Default ``QueryParser`` caching implementation.
     /// Parser-built mutable evaluator graphs are isolated on insertion and retrieval.
     /// Immutable leaves may retain their identity; custom evaluator internals are not cloned.
-    final class DefaultCache: QueryParserCache {
+    final class DefaultCache: QueryParserCache, @unchecked Sendable {
         // The value is arbitrarily chosen. Maybe use a low limit on watchOS?
         private static let defaultCountLimit = 300
 

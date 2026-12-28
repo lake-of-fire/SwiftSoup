@@ -13,15 +13,6 @@ final class Tokeniser {
     // Inline "&" handling in Data/RCDATA state to avoid state transitions for character references.
     private static let notCharRefChars = ParsingStrings([UnicodeScalar.BackslashT, "\n", "\r", UnicodeScalar.BackslashF, " ", "<", UnicodeScalar.Ampersand])
     private static let notNamedCharRefChars = ParsingStrings([UTF8Arrays.equalSign, UTF8Arrays.hyphen, UTF8Arrays.underscore])
-    private static let ampName = "amp".utf8Array
-    private static let ltName = "lt".utf8Array
-    private static let gtName = "gt".utf8Array
-    private static let quotName = "quot".utf8Array
-    private static let aposName = "apos".utf8Array
-    private static let nbspName = "nbsp".utf8Array
-    private static let copyName = "copy".utf8Array
-    private static let regName = "reg".utf8Array
-    private static let tradeName = "trade".utf8Array
     private static let ampCodepoints: [UnicodeScalar] = [UnicodeScalar.Ampersand]
     private static let ltCodepoints: [UnicodeScalar] = [UnicodeScalar.LessThan]
     private static let gtCodepoints: [UnicodeScalar] = [UnicodeScalar.GreaterThan]
@@ -192,12 +183,16 @@ final class Tokeniser {
     private let eofToken: Token.EOF = Token.EOF()
     private var lastStartTag: [UInt8]?  // the last start tag emitted, to test appropriate end tag
     private var lastStartTagId: Token.Tag.TagId = .none
+    private var rcdataEndTagLookaheadValid: Bool = false
+    private var rcdataEndTagLookaheadScannedFrom: Int = 0
+    private var rcdataEndTagLookaheadPos: Int? = nil
     private var selfClosingFlagAcknowledged: Bool = true
     private let lowercaseAttributeNames: Bool
     private let attributesNormalizedByDefault: Bool
     let lowercaseTagNames: Bool
     private let trackSourceRanges: Bool
     private let trackErrors: Bool
+    private let isXmlParser: Bool
     let trackAttributes: Bool
 
     @inline(__always)
@@ -206,7 +201,8 @@ final class Tokeniser {
     }
     
     init(_ reader: CharacterReader, _ errors: ParseErrorList?, _ settings: ParseSettings? = nil,
-         normalizesHtmlNumericReferences: Bool = true) {
+         isXmlParser: Bool = false, normalizesHtmlNumericReferences: Bool = true) {
+        self.isXmlParser = isXmlParser
         numericCharRefCache = normalizesHtmlNumericReferences ? Self.htmlNumericCharRefCache : Self.literalNumericCharRefCache
         self.reader = reader
         self.errors = errors
@@ -223,6 +219,25 @@ final class Tokeniser {
             lowercaseTagNames = false
             trackSourceRanges = true
             trackAttributes = true
+        }
+    }
+
+    @inline(__always)
+    func matchesTagStart(_ byte: UInt8) -> Bool {
+        if TokeniserStateVars.isAsciiAlpha(byte) { return true }
+        guard isXmlParser else { return false }
+        if byte < TokeniserStateVars.asciiUpperLimitByte {
+            return byte == TokeniserStateVars.colonByte || byte == TokeniserStateVars.underscoreByte
+        }
+        // XML 1.0 (Fifth Edition), production [4] NameStartChar. The reader's
+        // EOF/error sentinel U+FFFF is outside these ranges.
+        switch reader.current().value {
+        case 0xC0...0xD6, 0xD8...0xF6, 0xF8...0x2FF, 0x370...0x37D,
+             0x37F...0x1FFF, 0x200C...0x200D, 0x2070...0x218F, 0x2C00...0x2FEF,
+             0x3001...0xD7FF, 0xF900...0xFDCF, 0xFDF0...0xFFFD, 0x10000...0xEFFFF:
+            return true
+        default:
+            return false
         }
     }
 
@@ -368,6 +383,7 @@ final class Tokeniser {
                 lastStartTagId = .none
                 lastStartTag = try startTag.name()
             }
+            rcdataEndTagLookaheadValid = false
             if (startTag._selfClosing) {
                 selfClosingFlagAcknowledged = false
             }
@@ -442,7 +458,7 @@ final class Tokeniser {
                 return
             }
             let next = reader.input[reader.pos]
-            if next < TokeniserStateVars.asciiUpperLimitByte, TokeniserStateVars.isAsciiAlpha(next) {
+            if matchesTagStart(next) {
                 if try TokeniserState.readTagNameFromTagOpen(self, reader, true) {
                     return
                 }
@@ -461,26 +477,13 @@ final class Tokeniser {
                     return
                 }
                 let endByte = reader.currentByte()!
-                if endByte < TokeniserStateVars.asciiUpperLimitByte {
-                    if TokeniserStateVars.isAsciiAlpha(endByte) {
-                        if try TokeniserState.readTagNameFromTagOpen(self, reader, false) {
-                            return
-                        }
-                        return
-                    }
-                    if endByte == TokeniserStateVars.greaterThanByte {
-                        error(.Data)
-                        clearTagStart()
-                        advanceTransition(.Data)
-                    } else {
-                        error(.Data)
-                        clearTagStart()
-                        advanceTransition(.BogusComment)
-                    }
-                } else if reader.matchesLetter() {
-                    createTagPending(false)
-                    try TokeniserState.readTagName(.TagName, self, reader)
+                if matchesTagStart(endByte) {
+                    _ = try TokeniserState.readTagNameFromTagOpen(self, reader, false)
                     return
+                } else if endByte == TokeniserStateVars.greaterThanByte {
+                    error(.Data)
+                    clearTagStart()
+                    advanceTransition(.Data)
                 } else {
                     error(.Data)
                     clearTagStart()
@@ -489,11 +492,6 @@ final class Tokeniser {
             case TokeniserStateVars.questionMarkByte: // "?"
                 advanceTransitionAscii(.BogusComment)
             default:
-                if next >= TokeniserStateVars.asciiUpperLimitByte, reader.matchesLetter() {
-                    createTagPending(true)
-                    try TokeniserState.readTagName(.TagName, self, reader)
-                    return
-                }
                 error(.Data)
                 emit(UnicodeScalar.LessThan)
                 transition(.Data)
@@ -549,7 +547,7 @@ final class Tokeniser {
                 return
             }
             let next = reader.input[reader.pos]
-            if next < TokeniserStateVars.asciiUpperLimitByte, TokeniserStateVars.isAsciiAlpha(next) {
+            if matchesTagStart(next) {
                 if try TokeniserState.readTagNameFromTagOpen(self, reader, true) {
                     return
                 }
@@ -567,24 +565,12 @@ final class Tokeniser {
                     return
                 }
                 let endByte = reader.currentByte()!
-                if endByte < TokeniserStateVars.asciiUpperLimitByte {
-                    if TokeniserStateVars.isAsciiAlpha(endByte) {
-                        if try TokeniserState.readTagNameFromTagOpen(self, reader, false) {
-                            return
-                        }
-                        return
-                    }
-                    if endByte == TokeniserStateVars.greaterThanByte {
-                        error(.Data)
-                        advanceTransition(.Data)
-                    } else {
-                        error(.Data)
-                        advanceTransition(.BogusComment)
-                    }
-                } else if reader.matchesLetter() {
-                    createTagPending(false)
-                    try TokeniserState.readTagName(.TagName, self, reader)
+                if matchesTagStart(endByte) {
+                    _ = try TokeniserState.readTagNameFromTagOpen(self, reader, false)
                     return
+                } else if endByte == TokeniserStateVars.greaterThanByte {
+                    error(.Data)
+                    advanceTransition(.Data)
                 } else {
                     error(.Data)
                     advanceTransition(.BogusComment)
@@ -592,11 +578,6 @@ final class Tokeniser {
             case TokeniserStateVars.questionMarkByte: // "?"
                 advanceTransitionAscii(.BogusComment)
             default:
-                if next >= TokeniserStateVars.asciiUpperLimitByte, reader.matchesLetter() {
-                    createTagPending(true)
-                    try TokeniserState.readTagName(.TagName, self, reader)
-                    return
-                }
                 error(.Data)
                 emit(UnicodeScalar.LessThan)
                 transition(.Data)
@@ -825,33 +806,6 @@ final class Tokeniser {
             return nil
         }
 
-        if inAttribute {
-            if let b = reader.currentByte(), b < TokeniserStateVars.asciiUpperLimitByte,
-               (TokeniserStateVars.isAsciiAlpha(b) || Tokeniser.isAsciiDigit(b)) {
-                let start = reader.pos
-                var i = start
-                let end = reader.end
-                while i < end {
-                    let c = reader.input[i]
-                    if c == UTF8Arrays.semicolon[0] { // ";"
-                        break
-                    }
-                    if c == TokeniserStateVars.equalSignByte ||
-                        c == TokeniserStateVars.hyphenByte ||
-                        c == UTF8Arrays.underscore[0] {
-                        // Fast reject for attribute values like "&token=..." which can't form a character reference.
-                        return nil
-                    }
-                    if !TokeniserStateVars.isAsciiAlpha(c) && !Tokeniser.isAsciiDigit(c) {
-                        break
-                    }
-                    if i - start >= 31 {
-                        break
-                    }
-                    i &+= 1
-                }
-            }
-        }
         if let b = reader.currentByte(),
            b == TokeniserStateVars.hashByte {
             let start = reader.pos
@@ -956,136 +910,62 @@ final class Tokeniser {
             return [UnicodeScalar(charval)!]
         }
 
-        // named
-        reader.markPos()
-        do {
-            @inline(__always)
-            func fastNamedEntity(_ name: [UInt8], _ codepoints: [UnicodeScalar]) -> [UnicodeScalar]? {
-                let pos = reader.pos
-                let end = reader.end
-                let input = reader.input
-                let count = name.count
-                if pos + count > end { return nil }
-                for i in 0..<count {
-                    if input[pos + i] != name[i] { return nil }
-                }
-                let nextIndex = pos + count
-                if nextIndex < end {
-                    let nb = input[nextIndex]
-                    if nb >= TokeniserStateVars.asciiUpperLimitByte { return nil } // let slow path handle unicode letters/digits
-                    if TokeniserStateVars.isAsciiAlpha(nb) || Tokeniser.isAsciiDigit(nb) {
-                        return nil // not an exact match
-                    }
-                if inAttribute && (nb == TokeniserStateVars.equalSignByte || nb == TokeniserStateVars.hyphenByte || nb == TokeniserStateVars.underscoreByte) {
-                    return nil
-                }
-            }
-            reader.pos = nextIndex
-            if nextIndex < end, input[nextIndex] == UTF8Arrays.semicolon[0] { // ";"
-                reader.pos = nextIndex + 1
-            } else {
-                characterReferenceError("missing semicolon")
-            }
-            return codepoints
-        }
+        if let points = consumeBasicNamedEntityIfPresent() { return points }
 
-            if let b = reader.currentByte(), b < TokeniserStateVars.asciiUpperLimitByte {
-                switch b {
-                case TokeniserStateVars.lowerAByte: // a
-                    if let fast = fastNamedEntity(Self.ampName, Self.ampCodepoints) { return fast }
-                    if let fast = fastNamedEntity(Self.aposName, Self.aposCodepoints) { return fast }
-                case TokeniserStateVars.lowerLByte: // l
-                    if let fast = fastNamedEntity(Self.ltName, Self.ltCodepoints) { return fast }
-                case TokeniserStateVars.lowerGByte: // g
-                    if let fast = fastNamedEntity(Self.gtName, Self.gtCodepoints) { return fast }
-                case TokeniserStateVars.lowerQByte: // q
-                    if let fast = fastNamedEntity(Self.quotName, Self.quotCodepoints) { return fast }
-                default:
-                    break
-                }
+        let start = reader.pos
+        let name: ByteSlice
+        if isXmlParser {
+            name = reader.consumeLetterThenDigitSequenceSlice()
+        } else {
+            // Names in the HTML entity table contain only ASCII letters and digits.
+            while let byte = reader.currentByte(), TokeniserStateVars.isAsciiAlpha(byte) || Self.isAsciiDigit(byte) {
+                reader.advanceAscii()
             }
-             // get as many letters as possible, and look for matching entities.
-            let nameRef: ByteSlice
-            if let b = reader.currentByte(), b < TokeniserStateVars.asciiUpperLimitByte,
-               TokeniserStateVars.isAsciiAlpha(b) {
-                let start = reader.pos
-                var i = start
-                let end = reader.end
-                var hitNonAscii = false
-                while i < end {
-                    let c = reader.input[i]
-                    if c >= TokeniserStateVars.asciiUpperLimitByte {
-                        hitNonAscii = true
-                        break
-                    }
-                    if TokeniserStateVars.isAsciiAlpha(c) {
-                        i &+= 1
-                        continue
-                    }
-                    break
-                }
-                var j = i
-                while j < end {
-                    let c = reader.input[j]
-                    if c >= TokeniserStateVars.asciiUpperLimitByte {
-                        hitNonAscii = true
-                        break
-                    }
-                    if Tokeniser.isAsciiDigit(c) {
-                        j &+= 1
-                        continue
-                    }
-                    break
-                }
-                if hitNonAscii {
-                    reader.pos = start
-                    nameRef = reader.consumeLetterThenDigitSequenceSlice()
-                } else {
-                    reader.pos = j
-                    nameRef = reader.slice(start, j)
-                }
-            } else {
-                nameRef = reader.consumeLetterThenDigitSequenceSlice()
-            }
-            let looksLegit: Bool = (reader.currentByte() == UTF8Arrays.semicolon[0])
-            let points = Entities.lookupNamedEntity(nameRef, allowExtended: looksLegit)
-            if points == nil {
-                reader.rewindToMark()
-                if (looksLegit) { // named with semicolon
-                    characterReferenceError("invalid named reference '\(nameRef)'")
-                }
+            guard reader.pos > start else { return nil }
+            // An alphanumeric query key immediately followed by '=' cannot
+            // decode in an attribute, including any shorter legacy prefix.
+            if inAttribute && reader.currentByte() == TokeniserStateVars.equalSignByte {
+                reader.pos = start
                 return nil
             }
-            if inAttribute {
-                if let byte = reader.currentByte(), byte < TokeniserStateVars.asciiUpperLimitByte {
-                    if TokeniserStateVars.isAsciiAlpha(byte) || Tokeniser.isAsciiDigit(byte) ||
-                        byte == TokeniserStateVars.equalSignByte ||
-                        byte == TokeniserStateVars.hyphenByte ||
-                        byte == TokeniserStateVars.underscoreByte {
-                        // don't want that to match
-                        reader.rewindToMark()
-                        return nil
-                    }
-                } else if (reader.matchesLetter() || reader.matchesDigit() || reader.matchesAny(Self.notNamedCharRefChars)) {
-                    // don't want that to match
-                    reader.rewindToMark()
-                    return nil
+            name = reader.slice(start, reader.pos)
+        }
+        let terminated = reader.currentByte() == TokeniserStateVars.semicolonByte
+        var points = Entities.lookupNamedEntity(name, allowExtended: terminated)
+        if points == nil, !isXmlParser {
+            // Only legacy names can match before the end of this alphanumeric
+            // run. Bound the search by the entity table, even for very long input.
+            var length = min(name.count - 1, Entities.maxLegacyNameLength)
+            while length > 0 {
+                if let prefix = Entities.lookupNamedEntity(name[0..<length], allowExtended: false) {
+                    points = prefix
+                    reader.pos = start + length
+                    break
                 }
+                length -= 1
             }
-            if let endByte = reader.currentByte(), endByte == UTF8Arrays.semicolon[0] { // ";"
-                reader.advanceAscii()
-            } else {
-                characterReferenceError("missing semicolon") // missing semi
+        }
+        guard let points else {
+            reader.pos = start
+            if terminated && !name.isEmpty {
+                characterReferenceError("invalid named reference '\(name)'")
             }
-            if let points {
-                if points.count > 2 {
-                    try Validate.fail(msg: "Unexpected characters returned for \(nameRef) num: \(points.count)")
-                }
-                return points
+            return nil
+        }
+        if reader.currentByte() == TokeniserStateVars.semicolonByte {
+            reader.advanceAscii()
+        } else {
+            // In attributes, an ASCII alphanumeric or '=' after an unterminated
+            // name makes the whole reference literal.
+            if inAttribute, let next = reader.currentByte(),
+               TokeniserStateVars.isAsciiAlpha(next) || Self.isAsciiDigit(next) || next == TokeniserStateVars.equalSignByte ||
+               (isXmlParser && (reader.matchesLetter() || reader.matchesDigit() || reader.matchesAny(Self.notNamedCharRefChars))) {
+                reader.pos = start
+                return nil
             }
-            try Validate.fail(msg: "Entity name not found: \(nameRef)")
-            return []
-        } 
+            characterReferenceError("missing semicolon")
+        }
+        return points
     }
 
 
@@ -1107,6 +987,7 @@ final class Tokeniser {
     
     @inlinable
     func emitTagPending() throws {
+        finaliseAttributeName()
         try tagPending.finaliseTag()
         if trackSourceRanges, let start = pendingTagStartPos {
             tagPending.sourceRange = SourceRange(start: start, end: reader.pos)
@@ -1115,6 +996,13 @@ final class Tokeniser {
         }
         pendingTagStartPos = nil
         try emit(tagPending)
+    }
+
+    @inline(__always)
+    func finaliseAttributeName() {
+        if tagPending.finaliseAttributeName() && trackErrors {
+            error("Duplicate attribute")
+        }
     }
     
     func createCommentPending() {
@@ -1184,6 +1072,27 @@ final class Tokeniser {
             return nil
         }
         return lastStartTag
+    }
+
+    /// Cached forward scan for `</<endTagName>` inside RCDATA so repeated `<a`
+    /// sequences do not rescan the rest of the document in O(N^2).
+    @inline(__always)
+    func hasAppropriateEndTagAhead(_ endTagName: [UInt8]) -> Bool {
+        let currentPos = reader.pos
+        if rcdataEndTagLookaheadValid {
+            if let cachedPos = rcdataEndTagLookaheadPos {
+                if cachedPos >= currentPos && currentPos >= rcdataEndTagLookaheadScannedFrom {
+                    return true
+                }
+            } else if currentPos >= rcdataEndTagLookaheadScannedFrom {
+                return false
+            }
+        }
+        let matchPos = reader.firstIndexAsciiCaseInsensitive(prefix: UTF8Arrays.endTagStart, suffix: endTagName)
+        rcdataEndTagLookaheadValid = true
+        rcdataEndTagLookaheadScannedFrom = currentPos
+        rcdataEndTagLookaheadPos = matchPos
+        return matchPos != nil
     }
 
     @inline(__always)

@@ -149,12 +149,57 @@ open class StringUtil {
         return true
     }
 
+    private static func containsLowercaseAsciiKMP(
+        _ haystack: UnsafeBufferPointer<UInt8>,
+        _ lowerNeedle: [UInt8]
+    ) -> Bool {
+        let needleCount = lowerNeedle.count
+        var lps = [Int](repeating: 0, count: needleCount)
+        var len = 0
+        var i = 1
+        while i < needleCount {
+            if lowerNeedle[i] == lowerNeedle[len] {
+                len &+= 1
+                lps[i] = len
+                i &+= 1
+            } else if len != 0 {
+                len = lps[len - 1]
+            } else {
+                i &+= 1
+            }
+        }
+        let hayCount = haystack.count
+        var h = 0
+        var n = 0
+        while h < hayCount {
+            if Attributes.asciiLowercase(haystack[h]) == lowerNeedle[n] {
+                h &+= 1
+                n &+= 1
+                if n == needleCount {
+                    return true
+                }
+            } else if n != 0 {
+                n = lps[n - 1]
+            } else {
+                h &+= 1
+            }
+        }
+        return false
+    }
+
     @inline(__always)
     static func containsIgnoreCaseAscii(_ bytes: [UInt8], _ needle: [UInt8]) -> Bool {
         let hayCount = bytes.count
         let needleCount = needle.count
         if needleCount == 0 { return true }
         if needleCount > hayCount { return false }
+        if needleCount > 8 {
+            var lowerNeedle = [UInt8](repeating: 0, count: needleCount)
+            for idx in 0..<needleCount {
+                lowerNeedle[idx] = Attributes.asciiLowercase(needle[idx])
+            }
+            return bytes.withUnsafeBufferPointer { containsLowercaseAsciiKMP($0, lowerNeedle) }
+        }
         let limit = hayCount - needleCount
         var i = 0
         while i <= limit {
@@ -179,6 +224,13 @@ open class StringUtil {
         let needleCount = needle.count
         if needleCount == 0 { return true }
         if needleCount > hayCount { return false }
+        if needleCount > 8 {
+            var lowerNeedle = [UInt8](repeating: 0, count: needleCount)
+            for idx in 0..<needleCount {
+                lowerNeedle[idx] = Attributes.asciiLowercase(needle[idx])
+            }
+            return bytes.withUnsafeBytes { containsLowercaseAsciiKMP($0, lowerNeedle) }
+        }
         let limit = hayCount - needleCount
         var i = 0
         while i <= limit {
@@ -216,6 +268,9 @@ open class StringUtil {
         let needleCount = lowerNeedle.count
         if needleCount == 0 { return true }
         if needleCount > hayCount { return false }
+        if needleCount > 8 {
+            return bytes.withUnsafeBufferPointer { containsLowercaseAsciiKMP($0, lowerNeedle) }
+        }
         let limit = hayCount - needleCount
         var i = 0
         while i <= limit {
@@ -240,6 +295,9 @@ open class StringUtil {
         let needleCount = lowerNeedle.count
         if needleCount == 0 { return true }
         if needleCount > hayCount { return false }
+        if needleCount > 8 {
+            return bytes.withUnsafeBytes { containsLowercaseAsciiKMP($0, lowerNeedle) }
+        }
         let limit = hayCount - needleCount
         var i = 0
         while i <= limit {
@@ -1072,6 +1130,7 @@ open class StringUtil {
             }
             if asciiOnly && !hasWhitespace {
                 accum.write(contentsOf: basePtr, count: count)
+                lastWasWhite = false
                 return
             }
             if asciiOnly && hasWhitespace {
@@ -1089,6 +1148,7 @@ open class StringUtil {
                 memchr(basePtr, Int32(utf8NBSPLead), count) != nil
             if !hasWhitespace {
                 accum.write(contentsOf: basePtr, count: count)
+                lastWasWhite = false
                 return
             }
         }
@@ -1106,6 +1166,7 @@ open class StringUtil {
         }
         if !hasWhitespace {
             accum.write(contentsOf: basePtr, count: count)
+            lastWasWhite = false
             return
         }
         #endif
@@ -1240,10 +1301,11 @@ open class StringUtil {
                 return url.absoluteURL.absoluteString
             }
             
-            if base?.scheme != nil {
+            // Preserve empty references without letting a failed nonempty URL
+            // inherit the base URL's trusted scheme.
+            if relUrl.isEmpty {
                 return base!.absoluteString
             }
-            
             return empty
         }
     }

@@ -109,7 +109,9 @@ open class TextNode: Node {
         } catch {
 
         }
-        bumpTextMutationVersion()
+        if !isInBulkBuild() {
+            bumpTextMutationVersion()
+        }
         markSourceDirty()
         return self
     }
@@ -186,7 +188,9 @@ open class TextNode: Node {
         } else {
             _textSlice = slice
         }
-        bumpTextMutationVersion()
+        if !isInBulkBuild() {
+            bumpTextMutationVersion()
+        }
         markSourceDirty()
     }
 
@@ -264,12 +268,27 @@ open class TextNode: Node {
         let current = getWholeTextUTF8()
         try Validate.isTrue(val: utf8Offset <= current.count,
                             msg: "Split UTF-8 offset must not exceed the byte count")
-        guard let head = String(bytes: current[..<utf8Offset], encoding: .utf8),
-              let tail = String(bytes: current[utf8Offset...], encoding: .utf8) else {
+        guard let head = Self.decodeValidatedUTF8(current[..<utf8Offset]),
+              let tail = Self.decodeValidatedUTF8(current[utf8Offset...]) else {
             throw Exception.Error(type: ExceptionType.IllegalArgumentException,
                                   Message: "Split UTF-8 offset must separate valid Unicode scalar sequences")
         }
         return try splitText(head: head, tail: tail)
+    }
+
+    private static func decodeValidatedUTF8(_ bytes: ArraySlice<UInt8>) -> String? {
+        var decoder = UTF8()
+        var iterator = bytes.makeIterator()
+        while true {
+            switch decoder.decode(&iterator) {
+            case .scalarValue:
+                continue
+            case .emptyInput:
+                return String(decoding: bytes, as: UTF8.self)
+            case .error:
+                return nil
+            }
+        }
     }
 
     private func splitText(head: String, tail: String) throws -> TextNode {
@@ -282,17 +301,28 @@ open class TextNode: Node {
     }
 
     override func outerHtmlHead(_ accum: StringBuilder, _ depth: Int, _ out: OutputSettings) throws {
+        let preserve = (parentNode as? Element).map { Element.preserveWhitespace($0) } ?? false
+        outerHtmlHead(accum, depth, out, preserveWhitespace: preserve)
+    }
+
+    @inline(__always)
+    internal func outerHtmlHead(
+        _ accum: StringBuilder,
+        _ depth: Int,
+        _ out: OutputSettings,
+        preserveWhitespace: Bool
+    ) {
         if out.syntax() == .html,
            let element = parentNode as? Element,
            element.serializesAsRawText() {
             accum.append(wholeTextSlice())
             return
         }
-		if (out.prettyPrint() &&
-			((siblingIndex == 0 && (parentNode as? Element) != nil &&  (parentNode as! Element).tag().formatAsBlock() && !isBlank()) ||
+        if (out.prettyPrint() &&
+            ((siblingIndex == 0 && (parentNode as? Element) != nil &&  (parentNode as! Element).tag().formatAsBlock() && !isBlank()) ||
                 (out.outline() && hasSiblingNodes() && !isBlank()) )) {
             indent(accum, depth, out)
-		}
+        }
 
         if !out.prettyPrint() {
             let slice = wholeTextSlice()
@@ -312,13 +342,7 @@ open class TextNode: Node {
                     if memchr(base, Int32(TokeniserStateVars.ampersandByte), count) != nil { return true }
                     if memchr(base, Int32(TokeniserStateVars.lessThanByte), count) != nil { return true }
                     if memchr(base, Int32(TokeniserStateVars.greaterThanByte), count) != nil { return true }
-                    if let nbspLead = memchr(base, Int32(StringUtil.utf8NBSPLead), count) {
-                        let lead = nbspLead.assumingMemoryBound(to: UInt8.self)
-                        let idx = base.distance(to: lead)
-                        if idx + 1 < count, base[idx + 1] == StringUtil.utf8NBSPTrail {
-                            return true
-                        }
-                    }
+                    if Entities.containsNonBreakingSpace(buf) { return true }
                     return false
                 }
                 if !hasSpecial {
@@ -329,14 +353,7 @@ open class TextNode: Node {
             Entities.escape(accum, slice, out, false, false, false)
             return
         }
-        let normaliseWhite: Bool
-        if let par = parentNode as? Element,
-           !Element.preserveWhitespace(par) {
-            normaliseWhite = true
-        } else {
-            normaliseWhite = false
-        }
-
+        let normaliseWhite = (parentNode is Element) && !preserveWhitespace
         Entities.escape(accum, wholeTextSlice(), out, false, normaliseWhite, false)
     }
 

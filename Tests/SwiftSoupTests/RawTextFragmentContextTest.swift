@@ -65,6 +65,16 @@ final class RawTextFragmentContextTest: XCTestCase {
         }
     }
 
+    func testRawTextParseFragmentReturnsLiteralText() throws {
+        for tag in ["iframe", "noembed", "noframes", "style", "xmp"] {
+            let context = try target(tag)
+            let parsed = try Parser.parseFragment(literalSource, context, [])
+            XCTAssertEqual(parsed.count, 1, tag)
+            XCTAssertTrue(parsed[0] is TextNode, tag)
+            XCTAssertEqual((parsed[0] as? TextNode)?.getWholeText(), literalSource, tag)
+        }
+    }
+
     func testStyleStorageReflectsFullParseAndSyntheticFragmentRoot() throws {
         let fullyParsed = try target("style", content: literalSource)
         XCTAssertEqual(fullyParsed.getChildNodes().count, 1)
@@ -87,7 +97,6 @@ final class RawTextFragmentContextTest: XCTestCase {
         for tag in ["title", "textarea"] {
             let fullyParsed = try target(tag, content: literalSource)
             XCTAssertEqual(contents(of: fullyParsed), expected, tag)
-
             for mutate in [
                 { (element: Element) throws in try element.append(self.literalSource) },
                 { (element: Element) throws in try element.prepend(self.literalSource) },

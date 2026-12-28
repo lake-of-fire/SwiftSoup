@@ -37,6 +37,9 @@ extension HtmlTreeBuilder {
     func insertForeign(_ start: Token.StartTag, namespace: Element.Namespace) throws -> Element {
         // Do not use insert(StartTag): its HTML self-closing shortcut synthesizes
         // an end token, and HTML void-element traits do not apply here.
+        if !start.isSelfClosing() {
+            try ensureCanOpenElement()
+        }
         start.ensureAttributes()
         var name = String(decoding: start.normalName() ?? [], as: UTF8.self)
         if namespace == .svg { name = Self.svgNames[name] ?? name }
@@ -60,7 +63,7 @@ extension HtmlTreeBuilder {
         if let range = start.sourceRange { element.setSourceRange(range, complete: start.isSelfClosing()) }
         try insertNode(element)
         if start.isSelfClosing() { tokeniser.acknowledgeSelfClosingFlag() }
-        else { push(element) }
+        else { try push(element) }
         return element
     }
 
@@ -70,7 +73,18 @@ extension HtmlTreeBuilder {
         case .Char:
             // Null foreign characters become replacement characters.
             if let bytes = token.asCharacter().getData(), bytes.contains(0) {
-                try insert(Token.Char().data(Array(String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "\0", with: "\u{FFFD}").utf8)))
+                var replaced: [UInt8] = []
+                replaced.reserveCapacity(bytes.count)
+                for b in bytes {
+                    if b == 0 {
+                        replaced.append(0xEF)
+                        replaced.append(0xBF)
+                        replaced.append(0xBD)
+                    } else {
+                        replaced.append(b)
+                    }
+                }
+                try insert(Token.Char().data(replaced))
             } else { try insert(token.asCharacter()) }
             if !HtmlTreeBuilderState.isWhitespace(token) { framesetOk(false) }
         case .Comment:
@@ -90,11 +104,6 @@ extension HtmlTreeBuilder {
             try insertForeign(start, namespace: current.namespace())
         case .EndTag:
             let name = String(decoding: token.asEndTag().normalName() ?? [], as: UTF8.self)
-            if name == "br" || name == "p" {
-                while let node = currentElement(), node.namespace() != .html,
-                      !isMathTextIntegrationPoint(node), !isHTMLIntegrationPoint(node) { pop() }
-                return try process(token, state())
-            }
             for node in stack.reversed() {
                 if node.namespace() == .html { return try process(token, state()) }
                 if node.tagNameNormal() == name {

@@ -11,7 +11,8 @@ import Foundation
  A data node, for contents of style, script tags etc, where contents should not show in text().
  */
 open class DataNode: Node {
-    private static let DATA_KEY  = "data".utf8Array
+    private static let DATA_KEY = "data".utf8Array
+    private static let NODE_NAME_UTF8 = "#data".utf8Array
     private var rawDataSlice: ByteSlice? = nil
     private var rawDataSlices: [ByteSlice]? = nil
     private var rawDataSlicesCount: Int = 0
@@ -37,6 +38,10 @@ open class DataNode: Node {
         rawDataSlicesCount = 0
     }
 
+    private init(baseUriOnly baseUri: [UInt8]) {
+        super.init(baseUri)
+    }
+
     @usableFromInline
     internal convenience init(slice: ArraySlice<UInt8>, baseUri: [UInt8]) {
         self.init(slice: ByteSlice.fromArraySlice(slice), baseUri: baseUri)
@@ -44,6 +49,9 @@ open class DataNode: Node {
 
     @inline(__always)
     open override func nodeNameUTF8() -> [UInt8] {
+        if type(of: self) == DataNode.self {
+            return DataNode.NODE_NAME_UTF8
+        }
         return nodeName().utf8Array
     }
     
@@ -159,7 +167,7 @@ open class DataNode: Node {
         } else {
             rawDataSlice = slice
         }
-        if attributes == nil { bumpTextMutationVersion() }
+        if attributes == nil && !isInBulkBuild() { bumpTextMutationVersion() }
         markSourceDirty()
     }
 
@@ -205,6 +213,11 @@ open class DataNode: Node {
         return setWholeDataUTF8(data.utf8Array)
     }
 
+    /**
+     Set the data contents of this node from UTF-8 bytes without bridging through `String`.
+     - parameter data: unencoded UTF-8 data
+     - returns: this node, for chaining
+     */
     @discardableResult
     @inline(__always)
     open func setWholeDataUTF8(_ data: [UInt8]) -> DataNode {
@@ -221,6 +234,12 @@ open class DataNode: Node {
 
     @inline(__always)
     override func outerHtmlHead(_ accum: StringBuilder, _ depth: Int, _ out: OutputSettings)throws {
+        if let slices = rawDataSlices {
+            for slice in slices {
+                accum.append(slice)
+            }
+            return
+        }
         accum.append(wholeDataSlice()) // data is not escaped in return from data nodes, so " in script, style is plain
     }
 
@@ -240,20 +259,40 @@ open class DataNode: Node {
     }
 
     @inline(__always)
+    private func makeCopy() -> DataNode {
+        if attributes == nil {
+            if type(of: self) == DataNode.self {
+                if let slice = rawDataSlice {
+                    return DataNode(slice: slice, baseUri: baseUri!)
+                }
+                if let slices = rawDataSlices {
+                    let clone = DataNode(baseUriOnly: baseUri!)
+                    clone.rawDataSlices = slices
+                    clone.rawDataSlicesCount = rawDataSlicesCount
+                    return clone
+                }
+                return DataNode(baseUriOnly: baseUri!)
+            }
+            return DataNode(slice: ByteSlice.fromArray(getWholeDataUTF8()), baseUri: baseUri!)
+        }
+        return DataNode(getWholeDataUTF8(), baseUri!)
+    }
+
+    @inline(__always)
 	public override func copy(with zone: NSZone? = nil) -> Any {
-		let clone = DataNode(getWholeDataUTF8(), baseUri!)
+		let clone = makeCopy()
 		return copy(clone: clone)
 	}
 
 	@inline(__always)
 	public override func copy(parent: Node?) -> Node {
-		let clone = DataNode(getWholeDataUTF8(), baseUri!)
+		let clone = makeCopy()
 		return copy(clone: clone, parent: parent)
 	}
 
     @inline(__always)
     override func copyForDeepClone(parent: Node?) -> Node {
-        let clone = DataNode(getWholeDataUTF8(), baseUri!)
+        let clone = makeCopy()
         return copy(clone: clone, parent: parent, copyChildren: false, rebuildIndexes: false)
     }
 
