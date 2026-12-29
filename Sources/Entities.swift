@@ -1360,7 +1360,6 @@ public final class Entities: Sendable {
     @inline(__always)
     static func appendHex(_ n: Int, _ accum: StringBuilder) {
         if n < 16 {
-            accum.append(TokeniserStateVars.spaceByte)
             accum.append(hexDigits[n])
             return
         }
@@ -1444,8 +1443,7 @@ public final class Entities: Sendable {
             // UTF-16 can encode all valid sequences
             return true
         default:
-            // Fallback: Try creating a string and see if it succeeds
-            return String(bytes: bytes, encoding: encoder) != nil
+            return String(decoding: bytes, as: UTF8.self).data(using: encoder, allowLossyConversion: false) != nil
         }
     }
 
@@ -1462,8 +1460,7 @@ public final class Entities: Sendable {
             // UTF-16 can encode all valid sequences
             return true
         default:
-            // Fallback: Try creating a string and see if it succeeds
-            return String(bytes: bytes, encoding: encoder) != nil
+            return String(decoding: bytes, as: UTF8.self).data(using: encoder, allowLossyConversion: false) != nil
         }
     }
 
@@ -1479,7 +1476,7 @@ public final class Entities: Sendable {
             return true
         default:
             return bytes.withUnsafeBytes { buf in
-                return String(bytes: buf, encoding: encoder) != nil
+                return String(decoding: buf, as: UTF8.self).data(using: encoder, allowLossyConversion: false) != nil
             }
         }
     }
@@ -1497,8 +1494,7 @@ public final class Entities: Sendable {
             // UTF-16 can encode all valid sequences
             return true
         default:
-            // Fallback: Try creating a string and see if it succeeds
-            return String(bytes: [byte], encoding: encoder) != nil
+            return String(UnicodeScalar(byte)).data(using: encoder, allowLossyConversion: false) != nil
         }
     }
     

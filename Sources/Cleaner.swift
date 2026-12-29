@@ -132,19 +132,20 @@ extension Cleaner {
 
         private func createSafeElement(_ sourceEl: Element) throws -> ElementMeta {
             let sourceTag = sourceEl.tagName()
+            let normalizedTag = sourceTag.lowercased()
             let destAttrs = Attributes()
             var numDiscarded = 0
 
             if let sourceAttrs = sourceEl.getAttributes() {
                 for sourceAttr in sourceAttrs {
-                    if let destAttr = try whitelist.safeAttribute(sourceTag, sourceEl, sourceAttr) {
+                    if let destAttr = try whitelist.safeAttribute(normalizedTag, sourceEl, sourceAttr) {
                         destAttrs.put(attribute: destAttr)
                     } else {
                         numDiscarded += 1
                     }
                 }
             }
-            let enforcedAttrs = try whitelist.getEnforcedAttributes(sourceTag)
+            let enforcedAttrs = try whitelist.getEnforcedAttributes(normalizedTag)
             destAttrs.addAll(incoming: enforcedAttrs)
 
             let dest = try Element(Tag.valueOf(sourceTag.utf8Array), sourceEl.getBaseUriUTF8(), destAttrs)

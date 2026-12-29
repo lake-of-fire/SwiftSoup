@@ -317,7 +317,7 @@ open class Collector {
             return root.getElementsByAttributeNormalized(attrEval.keyBytes)
         }
         if let attrValueEval = eval as? Evaluator.AttributeWithValue {
-            if attrValueEval.keyBytes.starts(with: UTF8Arrays.absPrefix) {
+            if attrValueEval.keyBytes.starts(with: UTF8Arrays.absPrefix) || !StringUtil.isAscii(attrValueEval.valueBytes) {
                 return nil
             }
             return try root.getElementsByAttributeValueNormalized(
@@ -349,7 +349,7 @@ open class Collector {
 
         for (idx, evaluator) in evaluators.enumerated() {
             if let attrValueEval = evaluator as? Evaluator.AttributeWithValue {
-                if attrValueEval.keyBytes.starts(with: UTF8Arrays.absPrefix) {
+                if attrValueEval.keyBytes.starts(with: UTF8Arrays.absPrefix) || !StringUtil.isAscii(attrValueEval.valueBytes) {
                     return nil
                 }
                 return (try root.getElementsByAttributeValueNormalized(

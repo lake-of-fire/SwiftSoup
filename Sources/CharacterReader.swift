@@ -149,8 +149,10 @@ public final class CharacterReader {
         switch utf8Decoder.decode(&iterator) {
         case .scalarValue(let scalar):
             return scalar
-        case .emptyInput, .error:
+        case .emptyInput:
             return CharacterReader.EOF
+        case .error:
+            return Tokeniser.replacementChar
         }
     }
     
@@ -233,8 +235,11 @@ public final class CharacterReader {
             let scalarLength = UTF8.width(scalar)
             pos += scalarLength
             return scalar
-        case .emptyInput, .error:
+        case .emptyInput:
             return CharacterReader.EOF
+        case .error:
+            pos += 1
+            return Tokeniser.replacementChar
         }
     }
     

@@ -1292,7 +1292,8 @@ open class CssSelector {
         if let eval = evaluator as? Evaluator.AttributeWithValue {
             // Keep the already-parsed predicate for virtual attributes. Rebuilding
             // it from normalized strings would lose valid quoted empty operands.
-            guard !eval.keyBytes.starts(with: UTF8Arrays.absPrefix) else { return nil }
+            guard !eval.keyBytes.starts(with: UTF8Arrays.absPrefix),
+                  StringUtil.isAscii(eval.valueBytes) else { return nil }
             return try root.getElementsByAttributeValueNormalized(
                 eval.keyBytes,
                 eval.valueBytes,
@@ -1370,7 +1371,8 @@ open class CssSelector {
         }
         if let eval = evaluator as? Evaluator.AttributeWithValue {
             let normalizedKey = eval.keyBytes
-            guard Element.isHotAttributeKey(normalizedKey) else { return nil }
+            guard Element.isHotAttributeKey(normalizedKey),
+                  StringUtil.isAscii(eval.valueBytes) else { return nil }
             return IndexedCandidate(
                 elements: try root.getElementsByAttributeValueNormalized(
                     eval.keyBytes,

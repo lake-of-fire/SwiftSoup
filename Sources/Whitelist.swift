@@ -804,13 +804,24 @@ import Foundation
                     isEscaped = false
                 } else if character == "\\" {
                     isEscaped = true
+                } else if character == "\n" || character == "\r" || character == "\u{0C}" {
+                    quote = nil
                 } else if character == activeQuote {
                     quote = nil
                 }
                 continue
             }
 
+            if isEscaped {
+                buffer.append(character)
+                isEscaped = false
+                continue
+            }
+
             switch character {
+            case "\\":
+                isEscaped = true
+                buffer.append(character)
             case "\"", "'":
                 quote = character
                 buffer.append(character)
@@ -855,9 +866,25 @@ import Foundation
                     isEscaped = false
                 } else if character == "\\" {
                     isEscaped = true
+                } else if character == "\n" || character == "\r" || character == "\u{0C}" {
+                    quote = nil
                 } else if character == activeQuote {
                     quote = nil
                 }
+                index = style.index(after: index)
+                continue
+            }
+
+            if isEscaped {
+                result.append(character)
+                isEscaped = false
+                index = style.index(after: index)
+                continue
+            }
+
+            if character == "\\" {
+                isEscaped = true
+                result.append(character)
                 index = style.index(after: index)
                 continue
             }
@@ -908,6 +935,8 @@ import Foundation
         return !normalized.contains("expression(")
             && !normalized.contains("@import")
             && !normalized.contains("url(")
+            && !normalized.contains("image-set(")
+            && !normalized.contains("src(")
     }
 
     /// Decode escapes only for the denylist check. Keep the original spelling in
@@ -991,11 +1020,17 @@ import Foundation
                     isEscaped = false
                 } else if character == "\\" {
                     isEscaped = true
+                } else if character == "\n" || character == "\r" || character == "\u{0C}" {
+                    quote = nil
                 } else if character == activeQuote {
                     quote = nil
                 }
+            } else if isEscaped {
+                isEscaped = false
             } else {
                 switch character {
+                case "\\":
+                    isEscaped = true
                 case "\"", "'":
                     quote = character
                 case "(":
@@ -1115,7 +1150,7 @@ import Foundation
 
 open class TagName: TypedValue {
     override init(_ value: String) {
-        super.init(value)
+        super.init(value.lowercased())
     }
     
     init(_ value: [UInt8]) {
@@ -1133,7 +1168,7 @@ open class TagName: TypedValue {
 
 open class  AttributeKey: TypedValue {
     override init(_ value: String) {
-        super.init(value)
+        super.init(value.lowercased())
     }
 
     static func valueOf(_ value: String) -> AttributeKey {
@@ -1167,7 +1202,7 @@ open class AttributeValue: TypedValue {
 
 open class Protocol: TypedValue {
     override init(_ value: String) {
-        super.init(value)
+        super.init(value.lowercased())
     }
 
     static func valueOf(_ value: String) -> Protocol {

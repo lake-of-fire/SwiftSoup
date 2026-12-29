@@ -1790,6 +1790,10 @@ open class Element: Node {
         let trimmedKeySlice = needsTrim ? keySlice.trim() : keySlice
         let normalizedKey = Attributes.containsAsciiUppercase(trimmedKeySlice) ? trimmedKeySlice.lowercased() : trimmedKeySlice
         let isHotKey = Element.isHotAttributeKey(normalizedKey)
+        let normalizedValue = ByteSlice.fromArray(value.utf8Array).trim().lowercased()
+        if !StringUtil.isAscii(normalizedValue) {
+            return try Collector.collect(Evaluator.AttributeWithValue(key, value), self)
+        }
         if Element.dynamicAttributeValueIndexMaxKeys > 0,
            !isHotKey {
             ensureDynamicAttributeValueIndexKey(normalizedKey)
@@ -1799,7 +1803,6 @@ open class Element: Node {
                 rebuildQueryIndexesForHotAttributes()
                 isAttributeValueQueryIndexDirty = false
             }
-            let normalizedValue = ByteSlice.fromArray(value.utf8Array).trim().lowercased()
             let results = normalizedAttributeValueIndex?[normalizedKey]?[normalizedValue]?.compactMap { $0.value } ?? []
             return Elements(results)
         }
@@ -1818,6 +1821,9 @@ open class Element: Node {
         }
         let keySlice = ByteSlice.fromArray(keyBytes)
         let valueSlice = ByteSlice.fromArray(valueBytes)
+        if !StringUtil.isAscii(valueSlice) {
+            return try Collector.collect(Evaluator.AttributeWithValue(key, value), self)
+        }
         let isHotKey = Element.isHotAttributeKey(keySlice)
         if Element.dynamicAttributeValueIndexMaxKeys > 0,
            !isHotKey {

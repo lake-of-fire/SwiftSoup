@@ -278,7 +278,7 @@ open class Evaluator: @unchecked Sendable {
             if let slice = element.attrSlice(keyBytes) {
                 let needsTrim = (slice.first?.isWhitespace ?? false) || (slice.last?.isWhitespace ?? false)
                 let candidate = needsTrim ? slice.trim() : slice
-                return StringUtil.equalsIgnoreCase(valueBytes, candidate)
+                return StringUtil.equalsIgnoreCaseUnicodeAware(valueBytes, candidate)
             }
             if !Element.isAbsAttributeKey(keyBytes) {
                 return false
@@ -287,7 +287,7 @@ open class Evaluator: @unchecked Sendable {
             if bytes.isEmpty { return false }
             let needsTrim = (bytes.first?.isWhitespace ?? false) || (bytes.last?.isWhitespace ?? false)
             let candidate = needsTrim ? bytes.trim() : bytes
-            return valueBytes.equalsIgnoreCase(string: candidate)
+            return StringUtil.equalsIgnoreCaseUnicodeAware(valueBytes, candidate)
         }
 
         public override func toString() -> String {
@@ -306,14 +306,14 @@ open class Evaluator: @unchecked Sendable {
 
         public override func matches(_ root: Element, _ element: Element)throws->Bool {
             if let slice = element.attrSlice(keyBytes) {
-                return !StringUtil.equalsIgnoreCase(valueBytes, slice)
+                return !StringUtil.equalsIgnoreCaseUnicodeAware(valueBytes, slice)
             }
             if !Element.isAbsAttributeKey(keyBytes) {
                 return true
             }
             let bytes = try element.attr(keyBytes)
             if bytes.isEmpty { return true }
-            return !valueBytes.equalsIgnoreCase(string: bytes)
+            return !StringUtil.equalsIgnoreCaseUnicodeAware(valueBytes, bytes)
         }
 
         public override func toString() -> String {
@@ -548,7 +548,7 @@ open class Evaluator: @unchecked Sendable {
             try Validate.notEmpty(string: value2)
 
             self.key = key.trim().lowercased()
-            if value2.startsWith("\"") && value2.hasSuffix("\"") || value2.startsWith("'") && value2.hasSuffix("'") {
+            if value2.count >= 2 && (value2.startsWith("\"") && value2.hasSuffix("\"") || value2.startsWith("'") && value2.hasSuffix("'")) {
                 value2 = value2.substring(1, value2.count-2)
             }
             self.value = value2.trim().lowercased()

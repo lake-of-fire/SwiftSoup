@@ -263,6 +263,24 @@ open class StringUtil {
     }
 
     @inline(__always)
+    static func equalsIgnoreCaseUnicodeAware(_ lhs: [UInt8], _ rhs: ByteSlice) -> Bool {
+        if isAscii(lhs) && isAscii(rhs) {
+            return equalsIgnoreCase(lhs, rhs)
+        }
+        return String(decoding: lhs, as: UTF8.self).lowercased()
+            == String(decoding: rhs, as: UTF8.self).lowercased()
+    }
+
+    @inline(__always)
+    static func equalsIgnoreCaseUnicodeAware(_ lhs: [UInt8], _ rhs: [UInt8]) -> Bool {
+        if isAscii(lhs) && isAscii(rhs) {
+            return lhs.equalsIgnoreCase(string: rhs)
+        }
+        return String(decoding: lhs, as: UTF8.self).lowercased()
+            == String(decoding: rhs, as: UTF8.self).lowercased()
+    }
+
+    @inline(__always)
     static func containsLowercaseAscii(_ bytes: [UInt8], _ lowerNeedle: [UInt8]) -> Bool {
         let hayCount = bytes.count
         let needleCount = lowerNeedle.count
@@ -615,6 +633,8 @@ open class StringUtil {
                     return true
                 }
                 lastWasWhitespace = true
+            } else if byte == utf8NBSPLead, i + 1 < string.count, string[i + 1] == utf8NBSPTrail {
+                return true
             } else {
                 lastWasWhitespace = false
             }
@@ -639,6 +659,12 @@ open class StringUtil {
                     return true
                 }
                 lastWasWhitespace = true
+            } else if byte == utf8NBSPLead {
+                let next = string.index(after: i)
+                if next < end, string[next] == utf8NBSPTrail {
+                    return true
+                }
+                lastWasWhitespace = false
             } else {
                 lastWasWhitespace = false
             }
@@ -663,6 +689,8 @@ open class StringUtil {
                     return true
                 }
                 lastWasWhitespace = true
+            } else if byte == utf8NBSPLead, i + 1 < count, string[i + 1] == utf8NBSPTrail {
+                return true
             } else {
                 lastWasWhitespace = false
             }
@@ -720,12 +748,17 @@ open class StringUtil {
             }
             #else
             var hasWhitespace = false
-            for b in string {
+            var idx = string.startIndex
+            while idx < string.endIndex {
+                let b = string[idx]
                 if b == TokeniserStateVars.spaceByte ||
-                    (b >= TokeniserStateVars.tabByte && b <= TokeniserStateVars.carriageReturnByte) {
+                    (b >= TokeniserStateVars.tabByte && b <= TokeniserStateVars.carriageReturnByte) ||
+                    b == utf8NBSPLead ||
+                    b == utf8NBSPTrail {
                     hasWhitespace = true
                     break
                 }
+                idx = string.index(after: idx)
             }
             if !hasWhitespace {
                 accum.append(string)

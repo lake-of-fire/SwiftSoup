@@ -1933,7 +1933,7 @@ enum TokeniserState: TokeniserStateProtocol {
                 default:
                     t.error(self)
                     t.doctypePending.forceQuirks = true
-                    try t.emitDoctypePending()
+                    t.transition(.BogusDoctype)
                 }
             } else {
                 let c = r.consume()
@@ -1968,7 +1968,7 @@ enum TokeniserState: TokeniserStateProtocol {
                 default:
                     t.error(self)
                     t.doctypePending.forceQuirks = true
-                    try t.emitDoctypePending()
+                    t.transition(.BogusDoctype)
                 }
             }
             break
