@@ -469,11 +469,13 @@ enum TokeniserState: TokeniserStateProtocol {
                 return
             }
 
-            func anythingElse(_ t: Tokeniser, _ r: CharacterReader) {
+            func anythingElse(_ t: Tokeniser, _ r: CharacterReader, unconsume: Bool = true) {
                 t.emit(UTF8Arrays.endTagStart)
                 t.emit(t.dataBuffer.buffer)
                 t.clearTagStart()
-                r.unconsume()
+                if unconsume {
+                    r.unconsume()
+                }
                 t.transition(.Rcdata)
             }
 
@@ -504,6 +506,10 @@ enum TokeniserState: TokeniserStateProtocol {
                     anythingElse(t, r)
                 }
             } else {
+                if r.isEmpty() {
+                    anythingElse(t, r, unconsume: false)
+                    break
+                }
                 let c = r.consume()
                 let appropriate = try t.isAppropriateEndTagToken()
                 switch (c) {
@@ -511,23 +517,23 @@ enum TokeniserState: TokeniserStateProtocol {
                     if appropriate {
                         t.transition(.BeforeAttributeName)
                     } else {
-                        anythingElse(t, r)
+                        anythingElse(t, r, unconsume: c != TokeniserStateVars.eof)
                     }
                 case "/":
                     if appropriate {
                         t.transition(.SelfClosingStartTag)
                     } else {
-                        anythingElse(t, r)
+                        anythingElse(t, r, unconsume: c != TokeniserStateVars.eof)
                     }
                 case ">":
                     if appropriate {
                         try t.emitTagPending()
                         t.transition(.Data)
                     } else {
-                        anythingElse(t, r)
+                        anythingElse(t, r, unconsume: c != TokeniserStateVars.eof)
                     }
                 default:
-                    anythingElse(t, r)
+                    anythingElse(t, r, unconsume: c != TokeniserStateVars.eof)
                 }
             }
             break
@@ -2212,20 +2218,21 @@ enum TokeniserState: TokeniserStateProtocol {
         var needsExitTransition = false
         if (try t.isAppropriateEndTagToken() && !r.isEmpty()) {
             if let byte = r.currentByte(), byte < TokeniserStateVars.asciiUpperLimitByte {
-                r.advanceAscii()
                 switch byte {
                 case TokeniserStateVars.tabByte, TokeniserStateVars.newLineByte, TokeniserStateVars.carriageReturnByte, TokeniserStateVars.formFeedByte, TokeniserStateVars.spaceByte: // whitespace
+                    r.advanceAscii()
                     t.transition(BeforeAttributeName)
                     break
                 case TokeniserStateVars.slashByte: // "/"
+                    r.advanceAscii()
                     t.transition(SelfClosingStartTag)
                     break
                 case TokeniserStateVars.greaterThanByte: // ">"
+                    r.advanceAscii()
                     try t.emitTagPending()
                     t.transition(Data)
                     break
                 default:
-                    t.dataBuffer.append(byte)
                     needsExitTransition = true
                 }
             } else {
@@ -2242,7 +2249,9 @@ enum TokeniserState: TokeniserStateProtocol {
                     t.transition(Data)
                     break
                 default:
-                    t.dataBuffer.append(c)
+                    if c != TokeniserStateVars.eof {
+                        r.unconsume()
+                    }
                     needsExitTransition = true
                 }
             }
@@ -2292,8 +2301,8 @@ enum TokeniserState: TokeniserStateProtocol {
             }
         } else {
             t.tagPending.appendTagName(tagName, hasUppercase: hasUppercase)
-            if !hasUppercase {
-                t.tagPending.setTagIdFromSlice(tagName)
+            if !hasUppercase, let fullName = t.tagPending.tagNameSlice() {
+                t.tagPending.setTagIdFromSlice(fullName)
             } else {
                 t.tagPending.tagId = .none
             }
@@ -2348,8 +2357,8 @@ enum TokeniserState: TokeniserStateProtocol {
             }
         } else {
             t.tagPending.appendTagName(tagName, hasUppercase: hasUppercase)
-            if !hasUppercase {
-                t.tagPending.setTagIdFromSlice(tagName)
+            if !hasUppercase, let fullName = t.tagPending.tagNameSlice() {
+                t.tagPending.setTagIdFromSlice(fullName)
             } else {
                 t.tagPending.tagId = .none
             }
@@ -2377,22 +2386,10 @@ enum TokeniserState: TokeniserStateProtocol {
                     return true
                 }
                 if b == TokeniserStateVars.slashByte {
-                    var j = i &+ 1
-                    while j < r.end {
-                        let c = r.input[j]
-                        if c == TokeniserStateVars.tabByte ||
-                            c == TokeniserStateVars.newLineByte ||
-                            c == TokeniserStateVars.carriageReturnByte ||
-                            c == TokeniserStateVars.formFeedByte ||
-                            c == TokeniserStateVars.spaceByte {
-                            j &+= 1
-                            continue
-                        }
-                        break
-                    }
-                    if j < r.end, r.input[j] == TokeniserStateVars.greaterThanByte {
+                    let next = i &+ 1
+                    if next < r.end, r.input[next] == TokeniserStateVars.greaterThanByte {
                         t.tagPending._selfClosing = true
-                        r.pos = j &+ 1
+                        r.pos = next &+ 1
                         try t.emitTagPending()
                         t.transition(.Data)
                         return true
@@ -2400,7 +2397,7 @@ enum TokeniserState: TokeniserStateProtocol {
                 }
             }
         }
-        if !t.trackAttributes {
+        if !t.trackAttributes && r.currentByte() != TokeniserStateVars.nullByte {
             var i = r.pos
             var inSingle = false
             var inDouble = false
@@ -2919,7 +2916,13 @@ enum TokeniserState: TokeniserStateProtocol {
     private static func handleDataDoubleEscapeTag(_ t: Tokeniser, _ r: CharacterReader, _ primary: TokeniserState, _ fallback: TokeniserState) {
         @inline(__always)
         func transitionForDataBuffer(_ t: Tokeniser, _ primary: TokeniserState, _ fallback: TokeniserState) {
-            if t.dataBuffer.buffer == UTF8ArraySlices.script {
+            let buf = t.dataBuffer.buffer
+            let script = UTF8ArraySlices.script
+            let isScript = buf.count == script.count && zip(buf, script).allSatisfy { b, s in
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 0x20) : b
+                return lower == s
+            }
+            if isScript {
                 t.transition(primary)
             } else {
                 t.transition(fallback)
@@ -2953,6 +2956,11 @@ enum TokeniserState: TokeniserStateProtocol {
             return
         }
 
+        if r.isEmpty() {
+            t.transition(fallback)
+            return
+        }
+
         let c = r.consume()
         switch (c) {
         case UnicodeScalar.BackslashT, "\n", "\r", UnicodeScalar.BackslashF, " ", "/", ">":
@@ -2960,7 +2968,9 @@ enum TokeniserState: TokeniserStateProtocol {
             t.emit(c)
             break
         default:
-            r.unconsume()
+            if c != TokeniserStateVars.eof {
+                r.unconsume()
+            }
             t.transition(fallback)
         }
     }

@@ -18,10 +18,20 @@ extension HtmlTreeBuilder {
 
     @discardableResult
     func endTemplate() throws -> Bool {
-        guard stack.contains(where: { $0.namespace() == .html && $0.tagNameNormal() == "template" }) else {
+        guard let index = stack.lastIndex(where: { $0.namespace() == .html && $0.tagNameNormal() == "template" }) else {
             return false
         }
-        popStackToClose("template".utf8Array)
+        if index == stack.count - 1,
+           tracksSourceRanges,
+           let endTag = currentToken as? Token.EndTag,
+           let endRange = endTag.sourceRange,
+           let endName = endTag.normalName(),
+           endName == "template".utf8Array {
+            stack[index].setSourceRangeEnd(endRange.end)
+        } else if index < stack.count - 1 || (currentToken as? Token.EndTag)?.sourceRange == nil {
+            markStructuralChange(stack[index])
+        }
+        truncateStack(to: index)
         clearFormattingElementsToLastMarker()
         if !templateModes.isEmpty { templateModes.removeLast() }
         resetInsertionMode()

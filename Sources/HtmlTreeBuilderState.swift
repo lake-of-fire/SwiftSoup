@@ -1917,7 +1917,7 @@ enum HtmlTreeBuilderState: String, HtmlTreeBuilderStateProtocol {
                 let endTag: Token.EndTag = t.asEndTag()
                 let name = endTag.normalName()
                 if UTF8Arrays.colgroup == name {
-                    if UTF8Arrays.html == tb.currentElement()?.nodeNameUTF8() { // frag case
+                    if tb.currentElement()?.namespace() != .html || tb.currentElement()?.nodeNameUTF8() != UTF8Arrays.colgroup { // frag or template case
                         tb.error(self)
                         return false
                     } else {

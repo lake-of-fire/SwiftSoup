@@ -137,7 +137,7 @@ class HtmlTreeBuilder: TreeBuilder {
     override func initialiseParse(_ input: UnsafeBufferPointer<UInt8>, owner: AnyObject?, _ baseUri: [UInt8], _ errors: ParseErrorList, _ settings: ParseSettings) {
         resetParseState()
         super.initialiseParse(input, owner: owner, baseUri, errors, settings)
-        allowsIncrementalScopeTracking = type(of: settings) == ParseSettings.self
+        allowsIncrementalScopeTracking = type(of: settings) == ParseSettings.self && !settings.preservesTagCase()
         resetStackTracking()
     }
 
@@ -805,7 +805,7 @@ class HtmlTreeBuilder: TreeBuilder {
     /// Removes the top of the stack without invalidating tracking, so closing an element costs what it removes
     /// rather than a rebuild over the whole stack on the next scope check.
     @inline(__always)
-    private func truncateStack(to newCount: Int) {
+    func truncateStack(to newCount: Int) {
         var index = stack.count
         while index > newCount {
             index &-= 1
@@ -1365,52 +1365,51 @@ class HtmlTreeBuilder: TreeBuilder {
     @discardableResult
     @inline(__always)
     private func transitionForResetInsertionMode(_ node: Element, last: Bool) -> Bool {
-        if node.namespace() == .html && node.tagNameNormal() == "template" {
-            transition(templateModes.last ?? .InTemplate)
-            return true
-        }
-        let tagId = node._tag.tagId
-        switch tagId {
-        case .select:
-            transition(HtmlTreeBuilderState.InSelect)
-            return true
-        case .td:
-            transition(HtmlTreeBuilderState.InCell)
-            return true
-        case .th:
-            if !last {
-                transition(HtmlTreeBuilderState.InCell)
+        if node.namespace() == .html {
+            if node.tagNameNormal() == "template" {
+                transition(templateModes.last ?? .InTemplate)
                 return true
             }
-        case .tr:
-            transition(HtmlTreeBuilderState.InRow)
-            return true
-        case .tbody, .thead, .tfoot:
-            transition(HtmlTreeBuilderState.InTableBody)
-            return true
-        case .caption:
-            transition(HtmlTreeBuilderState.InCaption)
-            return true
-        case .colgroup:
-            transition(HtmlTreeBuilderState.InColumnGroup)
-            return true
-        case .table:
-            transition(HtmlTreeBuilderState.InTable)
-            return true
-        case .head:
-            transition(last ? .InBody : .InHead)
-            return true
-        case .body:
-            transition(HtmlTreeBuilderState.InBody)
-            return true
-        case .frameset:
-            transition(HtmlTreeBuilderState.InFrameset)
-            return true
-        case .html:
-            transition(HtmlTreeBuilderState.BeforeHead)
-            return true
-        default:
-            break
+            let tagId = node._tag.tagId
+            switch tagId {
+            case .select:
+                transition(HtmlTreeBuilderState.InSelect)
+                return true
+            case .td, .th:
+                if !last {
+                    transition(HtmlTreeBuilderState.InCell)
+                    return true
+                }
+            case .tr:
+                transition(HtmlTreeBuilderState.InRow)
+                return true
+            case .tbody, .thead, .tfoot:
+                transition(HtmlTreeBuilderState.InTableBody)
+                return true
+            case .caption:
+                transition(HtmlTreeBuilderState.InCaption)
+                return true
+            case .colgroup:
+                transition(HtmlTreeBuilderState.InColumnGroup)
+                return true
+            case .table:
+                transition(HtmlTreeBuilderState.InTable)
+                return true
+            case .head:
+                transition(last ? .InBody : .InHead)
+                return true
+            case .body:
+                transition(HtmlTreeBuilderState.InBody)
+                return true
+            case .frameset:
+                transition(HtmlTreeBuilderState.InFrameset)
+                return true
+            case .html:
+                transition(HtmlTreeBuilderState.BeforeHead)
+                return true
+            default:
+                break
+            }
         }
         if last {
             transition(HtmlTreeBuilderState.InBody)

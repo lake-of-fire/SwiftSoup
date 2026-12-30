@@ -77,6 +77,7 @@ extension Cleaner {
 
 		private let root: Element
 		private var destination: Element? // current element to append nodes to
+		private var pushedDepths: [Int] = []
 
         private let whitelist: Whitelist
 
@@ -94,39 +95,103 @@ extension Cleaner {
 			child.setParentNodeBulk(parent)
 		}
 
+		private func canCopyElement(_ sourceEl: Element) -> Bool {
+			guard whitelist.isSafeTag(sourceEl.tagNameUTF8()) else {
+				return false
+			}
+			switch sourceEl.elementNamespace {
+			case .html, .other:
+				return true
+			case .svg:
+				return sourceEl.tagNameNormal() == "svg" || destination?.elementNamespace == .svg
+			case .mathml:
+				return sourceEl.tagNameNormal() == "math" || destination?.elementNamespace == .mathml
+			}
+		}
+
+		private func containsASCIICaseInsensitive(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+			guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+			let limit = haystack.count - needle.count
+			for start in 0...limit {
+				var matched = true
+				for offset in 0..<needle.count {
+					let b = haystack[start + offset]
+					let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 0x20) : b
+					if lower != needle[offset] {
+						matched = false
+						break
+					}
+				}
+				if matched { return true }
+			}
+			return false
+		}
+
+		private func isSafeRawTextContent(_ bytes: [UInt8], sourceParent: Node?, for dest: Element) -> Bool {
+			guard let parentEl = sourceParent as? Element,
+			      parentEl.elementNamespace == dest.elementNamespace,
+			      parentEl.tagNameNormal() == dest.tagNameNormal() else {
+				return false
+			}
+			let tagName = dest.tagNameNormal()
+			let closeNeedle = Array(("</" + tagName).utf8)
+			if containsASCIICaseInsensitive(bytes, closeNeedle) {
+				return false
+			}
+			if tagName == "script" {
+				if containsASCIICaseInsensitive(bytes, Array("<!--".utf8)) ||
+				   containsASCIICaseInsensitive(bytes, Array("<script".utf8)) {
+					return false
+				}
+			}
+			return true
+		}
+
 		public func head(_ source: Node, _ depth: Int) throws {
 			if let sourceEl = source as? Element {
-				if whitelist.isSafeTag(sourceEl.tagNameUTF8()) { // safe, clone and copy safe attrs
+				if canCopyElement(sourceEl) { // safe, clone and copy safe attrs
 					let meta = try createSafeElement(sourceEl)
 					let destChild = meta.el
 					appendDirect(destChild, to: destination)
 
 					numDiscarded += meta.numAttribsDiscarded
 					destination = destChild
+					pushedDepths.append(depth)
 				} else if source != root { // not a safe tag, so don't add. don't count root against discarded.
 					numDiscarded += 1
 				}
 			} else if let sourceText = source as? TextNode {
-                let destText = TextNode(sourceText.getWholeTextUTF8(), source.getBaseUriUTF8())
-                appendDirect(destText, to: destination)
+				let wholeText = sourceText.getWholeTextUTF8()
+				if let dest = destination, dest.serializesAsRawText(),
+				   !isSafeRawTextContent(wholeText, sourceParent: source.parent(), for: dest) {
+					numDiscarded += 1
+				} else {
+					let destText = TextNode(wholeText, source.getBaseUriUTF8())
+					appendDirect(destText, to: destination)
+				}
 			} else if let sourceData = source as? DataNode {
-				if sourceData.parent() != nil && whitelist.isSafeTag(sourceData.parent()!.nodeNameUTF8()) {
-					let destData =  DataNode(sourceData.getWholeDataUTF8(), source.getBaseUriUTF8())
-					appendDirect(destData, to: destination)
-                } else {
-                    numDiscarded += 1
-                }
+				let wholeData = sourceData.getWholeDataUTF8()
+				if let sourceParent = sourceData.parent() as? Element,
+				   let dest = destination,
+				   whitelist.isSafeTag(sourceParent.nodeNameUTF8()),
+				   dest.elementNamespace == sourceParent.elementNamespace,
+				   dest.tagNameNormal() == sourceParent.tagNameNormal(),
+				   (!dest.serializesAsRawText() || isSafeRawTextContent(wholeData, sourceParent: sourceParent, for: dest)) {
+					let destData = DataNode(wholeData, source.getBaseUriUTF8())
+					appendDirect(destData, to: dest)
+				} else {
+					numDiscarded += 1
+				}
 			} else { // else, we don't care about comments, xml proc instructions, etc
 				numDiscarded += 1
 			}
 		}
 
 		public func tail(_ source: Node, _ depth: Int) throws {
-			if let x = source as? Element {
-				if whitelist.isSafeTag(x.nodeNameUTF8()) {
-					// would have descended, so pop destination stack
-					destination = destination?.parent()
-				}
+			if source is Element, pushedDepths.last == depth {
+				// would have descended, so pop destination stack
+				pushedDepths.removeLast()
+				destination = destination?.parent()
 			}
 		}
 
@@ -149,6 +214,7 @@ extension Cleaner {
             destAttrs.addAll(incoming: enforcedAttrs)
 
             let dest = try Element(Tag.valueOf(sourceTag.utf8Array), sourceEl.getBaseUriUTF8(), destAttrs)
+            dest.elementNamespace = sourceEl.elementNamespace
             return ElementMeta(dest, numDiscarded)
         }
 	}

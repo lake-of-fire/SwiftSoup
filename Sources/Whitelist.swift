@@ -127,6 +127,7 @@ import Foundation
             .addProtocols("a", "href", "ftp", "http", "https", "mailto")
             .addProtocols("blockquote", "cite", "http", "https")
             .addProtocols("cite", "cite", "http", "https")
+            .addProtocols("q", "cite", "http", "https")
 
             .addEnforcedAttribute("a", "rel", "nofollow")
     }
@@ -789,59 +790,88 @@ import Foundation
         return safeDeclarations.joined(separator: "; ")
     }
 
+    // CSS Syntax Level 3 §3.3 input preprocessing: normalize CRLF/CR/FF at the
+    // scalar level so grapheme clusters like "\r\n" or "'\u{0301}" cannot hide
+    // string or comment terminators from the sanitizer.
+    private func normalizeCSSInput(_ style: String) -> [UnicodeScalar] {
+        let raw = Array(style.unicodeScalars)
+        var normalized = [UnicodeScalar]()
+        normalized.reserveCapacity(raw.count)
+        var i = 0
+        while i < raw.count {
+            let s = raw[i]
+            if s.value == 0x0D { // \r or \r\n -> \n
+                if i + 1 < raw.count, raw[i + 1].value == 0x0A {
+                    i += 1
+                }
+                normalized.append("\n")
+            } else if s.value == 0x0C { // \f -> \n
+                normalized.append("\n")
+            } else {
+                normalized.append(s)
+            }
+            i += 1
+        }
+        return normalized
+    }
+
     private func parseStyleDeclarations(_ style: String) -> [CSSDeclaration] {
         let styleWithoutComments = stripCSSComments(style)
+        let scalars = normalizeCSSInput(styleWithoutComments)
         var declarations = [CSSDeclaration]()
-        var buffer = ""
-        var quote: Character?
+        var buffer = String.UnicodeScalarView()
+        var quote: UnicodeScalar?
         var isEscaped = false
         var parenthesisDepth = 0
 
-        for character in styleWithoutComments {
+        for scalar in scalars {
             if let activeQuote = quote {
-                buffer.append(character)
+                buffer.append(scalar)
                 if isEscaped {
                     isEscaped = false
-                } else if character == "\\" {
+                } else if scalar == "\\" {
                     isEscaped = true
-                } else if character == "\n" || character == "\r" || character == "\u{0C}" {
+                } else if scalar == "\n" {
                     quote = nil
-                } else if character == activeQuote {
+                } else if scalar == activeQuote {
                     quote = nil
                 }
                 continue
             }
 
             if isEscaped {
-                buffer.append(character)
+                buffer.append(scalar)
                 isEscaped = false
                 continue
             }
 
-            switch character {
+            switch scalar {
             case "\\":
+                // Outside strings, backslash followed by newline is not a valid CSS escape.
                 isEscaped = true
-                buffer.append(character)
+                buffer.append(scalar)
+            case "\n":
+                buffer.append(scalar)
             case "\"", "'":
-                quote = character
-                buffer.append(character)
+                quote = scalar
+                buffer.append(scalar)
             case "(":
                 parenthesisDepth += 1
-                buffer.append(character)
+                buffer.append(scalar)
             case ")":
                 parenthesisDepth = max(0, parenthesisDepth - 1)
-                buffer.append(character)
+                buffer.append(scalar)
             case ";" where parenthesisDepth == 0:
-                if let declaration = parseStyleDeclaration(buffer) {
+                if let declaration = parseStyleDeclaration(String(buffer)) {
                     declarations.append(declaration)
                 }
                 buffer.removeAll(keepingCapacity: true)
             default:
-                buffer.append(character)
+                buffer.append(scalar)
             }
         }
 
-        if let declaration = parseStyleDeclaration(buffer) {
+        if let declaration = parseStyleDeclaration(String(buffer)) {
             declarations.append(declaration)
         }
 
@@ -849,72 +879,78 @@ import Foundation
     }
 
     private func stripCSSComments(_ style: String) -> String {
-        // A comment cannot start without an ASCII slash. Leave the existing
-        // quote/escape-aware scanner authoritative whenever one is present.
+        // A comment cannot start without an ASCII slash. Still normalize only
+        // when needed so callers keep fast path for simple styles.
         guard style.utf8.contains(0x2F) else { return style }
-        var result = ""
-        var quote: Character?
+        let scalars = normalizeCSSInput(style)
+        var result = String.UnicodeScalarView()
+        var quote: UnicodeScalar?
         var isEscaped = false
-        var index = style.startIndex
+        var index = 0
 
-        while index < style.endIndex {
-            let character = style[index]
+        while index < scalars.count {
+            let scalar = scalars[index]
 
             if let activeQuote = quote {
-                result.append(character)
+                result.append(scalar)
                 if isEscaped {
                     isEscaped = false
-                } else if character == "\\" {
+                } else if scalar == "\\" {
                     isEscaped = true
-                } else if character == "\n" || character == "\r" || character == "\u{0C}" {
+                } else if scalar == "\n" {
                     quote = nil
-                } else if character == activeQuote {
+                } else if scalar == activeQuote {
                     quote = nil
                 }
-                index = style.index(after: index)
+                index += 1
                 continue
             }
 
             if isEscaped {
-                result.append(character)
+                result.append(scalar)
                 isEscaped = false
-                index = style.index(after: index)
+                index += 1
                 continue
             }
 
-            if character == "\\" {
+            if scalar == "\\" {
+                if index + 1 < scalars.count, scalars[index + 1] == "\n" {
+                    result.append(scalar)
+                    index += 1
+                    continue
+                }
                 isEscaped = true
-                result.append(character)
-                index = style.index(after: index)
+                result.append(scalar)
+                index += 1
                 continue
             }
 
-            if character == "\"" || character == "'" {
-                quote = character
-                result.append(character)
-                index = style.index(after: index)
+            if scalar == "\"" || scalar == "'" {
+                quote = scalar
+                result.append(scalar)
+                index += 1
                 continue
             }
 
-            if character == "/", style.index(after: index) < style.endIndex, style[style.index(after: index)] == "*" {
-                index = style.index(index, offsetBy: 2)
-                while index < style.endIndex {
-                    if style[index] == "*",
-                       style.index(after: index) < style.endIndex,
-                       style[style.index(after: index)] == "/" {
-                        index = style.index(index, offsetBy: 2)
+            if scalar == "/", index + 1 < scalars.count, scalars[index + 1] == "*" {
+                index += 2
+                while index < scalars.count {
+                    if scalars[index] == "*",
+                       index + 1 < scalars.count,
+                       scalars[index + 1] == "/" {
+                        index += 2
                         break
                     }
-                    index = style.index(after: index)
+                    index += 1
                 }
                 continue
             }
 
-            result.append(character)
-            index = style.index(after: index)
+            result.append(scalar)
+            index += 1
         }
 
-        return result
+        return String(result)
     }
 
     private func isAlwaysUnsafeCSSProperty(_ propertyName: String) -> Bool {
@@ -1006,56 +1042,60 @@ import Foundation
             return nil
         }
 
-        var quote: Character?
+        let scalars = normalizeCSSInput(trimmedDeclaration)
+        var quote: UnicodeScalar?
         var isEscaped = false
         var parenthesisDepth = 0
-        var colonIndex: String.Index?
-        var index = trimmedDeclaration.startIndex
+        var colonOffset: Int?
+        var index = 0
 
-        while index < trimmedDeclaration.endIndex {
-            let character = trimmedDeclaration[index]
+        while index < scalars.count {
+            let scalar = scalars[index]
 
             if let activeQuote = quote {
                 if isEscaped {
                     isEscaped = false
-                } else if character == "\\" {
+                } else if scalar == "\\" {
                     isEscaped = true
-                } else if character == "\n" || character == "\r" || character == "\u{0C}" {
+                } else if scalar == "\n" {
                     quote = nil
-                } else if character == activeQuote {
+                } else if scalar == activeQuote {
                     quote = nil
                 }
             } else if isEscaped {
                 isEscaped = false
             } else {
-                switch character {
+                switch scalar {
                 case "\\":
+                    if index + 1 < scalars.count, scalars[index + 1] == "\n" {
+                        index += 1
+                        continue
+                    }
                     isEscaped = true
                 case "\"", "'":
-                    quote = character
+                    quote = scalar
                 case "(":
                     parenthesisDepth += 1
                 case ")":
                     parenthesisDepth = max(0, parenthesisDepth - 1)
                 case ":" where parenthesisDepth == 0:
-                    colonIndex = index
-                    index = trimmedDeclaration.endIndex
+                    colonOffset = index
+                    index = scalars.count
                     continue
                 default:
                     break
                 }
             }
 
-            index = trimmedDeclaration.index(after: index)
+            index += 1
         }
 
-        guard let colonIndex else {
+        guard let colonOffset else {
             return nil
         }
 
-        let name = trimmedDeclaration[..<colonIndex].trimmingCharacters(in: .whitespacesAndNewlines)
-        let valueStart = trimmedDeclaration.index(after: colonIndex)
-        let value = trimmedDeclaration[valueStart...].trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = String(String.UnicodeScalarView(scalars[..<colonOffset])).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(String.UnicodeScalarView(scalars[(colonOffset + 1)...])).trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !name.isEmpty, !value.isEmpty else {
             return nil
